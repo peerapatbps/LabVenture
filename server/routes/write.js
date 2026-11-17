@@ -526,6 +526,8 @@ router.post('/nodes', requireAuth, async (req, res) => {
       [r.param_key, r.trans_dtm, r.trans_time, r.trans_value, now]
     );
   }
+  // KPI audit trail: ผู้บันทึกของแถว node_record_log ที่ trigger เพิ่งสร้าง (recorded_at = now ของ request นี้)
+  require('../services/kpi/events').stampRecordLog(now, { actor: recorder_name || null, source: 'form' });
   persist();
 
   // Forward to AquaDAT only records that have configparam_id

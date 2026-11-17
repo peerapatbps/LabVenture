@@ -233,7 +233,7 @@ router.get('/cases/:id/car-draft', async (req, res) => {
 router.post('/cases/:id/car', async (req, res) => {
   const carKey = req.body?.car_key;
   if (!carKey) return res.status(400).json({ error: 'ต้องระบุ car_key' });
-  if (!getDb().get('SELECT id FROM car_log WHERE unique_key = ?', [carKey])) {
+  if (!getDb().get('SELECT id FROM car_log WHERE unique_key = ? AND deleted_at IS NULL', [carKey])) {
     return res.status(404).json({ error: `ไม่พบ CAR ${carKey}` });
   }
   if (!await caseForCar(req, res)) return;

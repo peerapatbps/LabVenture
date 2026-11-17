@@ -630,6 +630,9 @@ function initDb() {
     )
   `);
 
+  // KPI / Outcome (CAR Lean proposal): event log + fact + metric tables — docs/kpi_decision_log.md
+  require('./kpi/schema').initKpiSchema(db);
+
   db.run('CREATE TABLE IF NOT EXISTS db_meta (key TEXT PRIMARY KEY, value TEXT)');
   const tables = listTables(db);
   const created = tables.filter(t => !before.has(t) && t !== 'db_meta');

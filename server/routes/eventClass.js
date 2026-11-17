@@ -216,7 +216,7 @@ router.get('/occurrences/:id/car-draft', attachActor, (req, res) => {
 router.post('/occurrences/:id/car', attachActor, requireWrite, (req, res) => {
   const carKey = req.body?.car_key;
   if (!carKey) return res.status(400).json({ error: 'ต้องระบุ car_key' });
-  if (!getDb().get('SELECT id FROM car_log WHERE unique_key = ?', [carKey])) return res.status(404).json({ error: `ไม่พบ CAR ${carKey}` });
+  if (!getDb().get('SELECT id FROM car_log WHERE unique_key = ? AND deleted_at IS NULL', [carKey])) return res.status(404).json({ error: `ไม่พบ CAR ${carKey}` });
   if (!occForCar(req, res)) return;
   getDb().run("UPDATE event_occurrences SET car_status = 'issued', car_key = ?, car_by = ?, car_at = ?, car_note = NULL WHERE id = ?",
     [carKey, req.actor.name, nowTH(), req.params.id]);

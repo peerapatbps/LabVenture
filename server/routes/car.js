@@ -6,6 +6,10 @@ const { fetchUserProfile } = require('../services/aquadat');
 const { createCar, nextCarNumber } = require('../services/carCreate');
 const { isSuperadminIdentity } = require('../services/actor');
 const { normalizeFindings } = require('../services/carFindings');
+const { logCarStep } = require('../services/kpi/events');
+
+// ใบที่ถูกลบ (soft delete) ไม่แสดงในรายการ/ทะเบียน แต่ยังอยู่ใน DB ให้ตัวชี้วัดนับได้
+const LIVE = 'deleted_at IS NULL';
 
 // ── attachCarUser middleware ───────────────────────────────────────────────
 async function attachCarUser(req, res, next) {
@@ -117,7 +121,7 @@ router.get('/', (req, res) => {
   const db = getDb();
   const { status_code, from, to } = req.query;
   const rf = roleFilter(req.carUser);
-  let sql = 'SELECT * FROM car_log WHERE 1=1' + rf.where;
+  let sql = `SELECT * FROM car_log WHERE ${LIVE}` + rf.where;
   const params = rf.params;
 
   if (status_code) { sql += ' AND status_code = ?'; params.push(parseInt(status_code)); }
@@ -141,7 +145,7 @@ router.get('/log/:fmt(xlsx|pdf)', async (req, res) => {
   const system = req.query.system || '';
   if (system && !SYSTEMS.includes(system)) return res.status(400).json({ error: `ระบบไม่ถูกต้อง (${system})` });
   const rf = roleFilter(req.carUser);
-  const cars = getDb().all(`SELECT * FROM car_log WHERE 1=1${rf.where} ORDER BY issued_at ASC, id ASC`, rf.params)
+  const cars = getDb().all(`SELECT * FROM car_log WHERE ${LIVE}${rf.where} ORDER BY issued_at ASC, id ASC`, rf.params)
     .filter(c => fiscalYearBE(ymdTH(c.issued_at, true)) === fy && (!system || c.system_type === system));
   const systems = system ? [system] : SYSTEMS.filter(x => cars.some(c => c.system_type === x));
   try {
@@ -172,7 +176,7 @@ router.get('/analytics', (req, res) => {
   const db = getDb();
   const overdue = db.all(`
     SELECT * FROM car_log
-    WHERE status_code NOT IN (60, 70)
+    WHERE status_code NOT IN (60, 70) AND ${LIVE}
     AND deadline_at < date('now')
     ORDER BY deadline_at ASC
   `);
@@ -189,7 +193,7 @@ router.get('/steps/:id', (req, res) => {
 // Find by unique_key
 router.get('/by-key/:key', (req, res) => {
   const db = getDb();
-  const car = db.get('SELECT * FROM car_log WHERE unique_key = ?', [req.params.key]);
+  const car = db.get(`SELECT * FROM car_log WHERE unique_key = ? AND ${LIVE}`, [req.params.key]);
   if (!car) return res.status(404).json({ error: 'Not found' });
   res.json(car);
 });
@@ -226,10 +230,11 @@ router.patch('/:id', async (req, res) => {
   const id = parseInt(req.params.id);
   if (isNaN(id)) return res.status(400).json({ error: 'Invalid ID' });
 
-  const car = db.get('SELECT * FROM car_log WHERE id = ?', [id]);
+  const car = db.get(`SELECT * FROM car_log WHERE id = ? AND ${LIVE}`, [id]);
   if (!car) return res.status(404).json({ error: 'Not found' });
 
   const { status_code, form_data, followup2_deadline, ...rest } = req.body;
+  let actorName = req.carUser?.name || null;   // ผู้เปลี่ยนสถานะ → car_steps.actor
 
   // อนุมัติ (20 → 30) = กลุ่ม 3A เท่านั้น · พิจารณาปิด/ตีกลับ (50 → 60/70) = กลุ่ม 3B เท่านั้น (Admin ทำแทนไม่ได้)
   const from = car.status_code || 10;
@@ -242,6 +247,7 @@ router.patch('/:id', async (req, res) => {
     if (!groups.includes(needGroup)) {
       return res.status(403).json({ error: needGroup === '3a' ? 'อนุมัติได้เฉพาะกลุ่ม 3A (ผอ.กผจ.)' : 'พิจารณาปิดได้เฉพาะกลุ่ม 3B (ผอ.ฝผม.)' });
     }
+    actorName = u?.name || actorName;
   }
 
   // ตอบส่วนที่ 2 (10/15 → 20): เฉพาะผู้ถือใบปัจจุบัน / คนในผลัดเดียวกัน / Admin
@@ -252,6 +258,7 @@ router.patch('/:id', async (req, res) => {
     if (!canHold(u, car)) {
       return res.status(403).json({ error: `ใบนี้อยู่ที่ ${holderOf(car).name || 'ผู้รับ'} — คุณยังตอบไม่ได้` });
     }
+    actorName = u?.name || actorName;
   }
 
   const sets = [], params = [];
@@ -296,8 +303,7 @@ router.patch('/:id', async (req, res) => {
 
     // Record step history
     if (status_code != null && status_code !== car.status_code) {
-      db.run("INSERT INTO car_steps (car_id, step, updated_at) VALUES (?,?,datetime('now'))",
-        [id, String(status_code)]);
+      logCarStep(id, String(status_code), { from: car.status_code || 10, actor: actorName });
     }
   }
 
@@ -334,9 +340,10 @@ router.post('/:id/resend-line', async (req, res) => {
     const u = await resolveCarUser(req);
     if (!u || u.isObserver) return res.status(403).json({ error: 'ไม่มีสิทธิ์ส่ง LINE' });
     const db = getDb();
-    const car = db.get('SELECT * FROM car_log WHERE id = ?', [id]);
+    const car = db.get(`SELECT * FROM car_log WHERE id = ? AND ${LIVE}`, [id]);
     if (!car) return res.status(404).json({ error: 'Not found' });
-    const sent = await pushCarMessage(car, car.status_code || 10);
+    // ส่งซ้ำ = การตามงาน 1 ครั้ง (notification_log kind=resend) — ตัวชี้วัด "ภาระการตามงาน"
+    const sent = await pushCarMessage(car, car.status_code || 10, null, { kind: 'resend', actor: u.name });
     if (!sent) return res.status(503).json({ error: 'ยังไม่ได้ตั้งค่า LINE (token / group) ที่ server' });
     const at = nowTH();
     db.run('UPDATE car_log SET line_sent_at = ? WHERE id = ?', [at, id]);
@@ -377,7 +384,7 @@ router.post('/:id/forward', async (req, res) => {
   }];
   db.run(`UPDATE car_log SET status_code = 15, assignee_name = ?, assignee_dept = ?, form_data = ? WHERE id = ?`,
     [toName, toDept || null, JSON.stringify(fd), id]);
-  db.run("INSERT INTO car_steps (car_id, step, updated_at) VALUES (?, '15', datetime('now'))", [id]);
+  logCarStep(id, '15', { from: car.status_code || 10, actor: u?.name, note: `ส่งต่อให้ ${toName}${reason ? ` — ${reason}` : ''}` });
   persist();
 
   const updated = db.get('SELECT * FROM car_log WHERE id = ?', [id]);
@@ -407,7 +414,7 @@ router.post('/:id/reclaim', async (req, res) => {
   }];
   db.run('UPDATE car_log SET status_code = 10, assignee_name = NULL, assignee_dept = NULL, form_data = ? WHERE id = ?',
     [JSON.stringify(fd), id]);
-  db.run("INSERT INTO car_steps (car_id, step, updated_at) VALUES (?, 'reclaim', datetime('now'))", [id]);
+  logCarStep(id, 'reclaim', { from: 15, to: 10, actor: u.name });
   persist();
 
   const updated = db.get('SELECT * FROM car_log WHERE id = ?', [id]);
@@ -440,7 +447,7 @@ router.post('/:id/revert', requireCarAdmin, (req, res) => {
   const legacyStep = { 20: 'responded', 30: 'approved', 40: 'approved', 50: 'validated' }[to];
   db.run(`UPDATE car_log SET status_code = ?, current_step = ?, form_data = ?${to <= 30 ? ', followup2_deadline = NULL' : ''} WHERE id = ?`,
     [to, legacyStep, JSON.stringify(fd), id]);
-  db.run("INSERT INTO car_steps (car_id, step, updated_at) VALUES (?, ?, datetime('now'))", [id, `revert:${to}`]);
+  logCarStep(id, `revert:${to}`, { from: car.status_code, to, actor: req.carAdminUser.name, note: removed.length ? `ล้าง ${removed.join(',')}` : null });
   console.log(`[CAR] #${id} (${car.car_number || car.unique_key}) reverted ${car.status_code} → ${to} by ${req.carAdminUser.name}; cleared ${removed.join(',')}`);
   persist();
   res.json({ ok: true, car: db.get('SELECT * FROM car_log WHERE id = ?', [id]), cleared: removed });
@@ -479,21 +486,25 @@ router.put('/:id/section1', requireCarAdmin, (req, res) => {
      findings.length ? JSON.stringify(findings) : null, f0?.value ?? null, f0?.threshold ?? null, f0?.direction ?? null,
      id]
   );
-  db.run("INSERT INTO car_steps (car_id, step, updated_at) VALUES (?, 'edited', datetime('now'))", [id]);
+  logCarStep(id, 'edited', { from: car.status_code, to: car.status_code, actor: req.carAdminUser.name, note: 'แก้ส่วนที่ 1' });
   console.log(`[CAR] section 1 of #${id} (${carNumber || car.unique_key}) edited by ${req.carAdminUser.name}`);
   persist();
   res.json({ ok: true, car: db.get('SELECT * FROM car_log WHERE id = ?', [id]) });
 });
 
-// ลบ CAR ถาวร (+ ประวัติ car_steps). เหตุการณ์แจ้งเตือนที่ผูกอยู่ → กลับเป็น pending ให้ออกใหม่ได้
+// ลบ CAR — soft delete: หายจากทุกรายการ/ทะเบียน แต่แถวและประวัติ car_steps ยังอยู่ (ตัวชี้วัดย้อนหลังไม่เปลี่ยน)
+// car_number ย้ายไป deleted_car_number → เลขนั้นออกใหม่ได้เหมือนการลบแบบเดิม · body.reason (ไม่บังคับ)
+// เหตุการณ์แจ้งเตือนที่ผูกอยู่ → กลับเป็น pending ให้ออกใหม่ได้
 router.delete('/:id', requireCarAdmin, (req, res) => {
   const id = parseInt(req.params.id);
   if (isNaN(id)) return res.status(400).json({ error: 'Invalid ID' });
   const db = getDb();
-  const car = db.get('SELECT * FROM car_log WHERE id = ?', [id]);
+  const car = db.get(`SELECT * FROM car_log WHERE id = ? AND ${LIVE}`, [id]);
   if (!car) return res.status(404).json({ error: 'Not found' });
-  db.run('DELETE FROM car_steps WHERE car_id = ?', [id]);
-  db.run('DELETE FROM car_log WHERE id = ?', [id]);
+  const reason = String(req.body?.reason || req.query?.reason || '').trim() || null;
+  db.run(`UPDATE car_log SET deleted_at = ?, deleted_by = ?, deleted_reason = ?, deleted_car_number = car_number, car_number = NULL
+          WHERE id = ?`, [nowTH(), req.carAdminUser.name, reason, id]);
+  logCarStep(id, 'deleted', { from: car.status_code, to: car.status_code, actor: req.carAdminUser.name, note: reason });
   let occ = 0;
   try {
     occ = db.get('SELECT COUNT(*) AS n FROM event_occurrences WHERE car_key = ?', [car.unique_key]).n;
@@ -510,7 +521,7 @@ router.get('/:id', (req, res) => {
   const id = parseInt(req.params.id);
   if (isNaN(id)) return res.status(400).json({ error: 'Invalid ID' });
   const db = getDb();
-  const car = db.get('SELECT * FROM car_log WHERE id = ?', [id]);
+  const car = db.get(`SELECT * FROM car_log WHERE id = ? AND ${LIVE}`, [id]);
   if (!car) return res.status(404).json({ error: 'Not found' });
   res.json(car);
 });

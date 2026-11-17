@@ -28,6 +28,7 @@ function fiscalYearBE(isoTH) {
 function nextCarNumber(db, prefix, carType, fy = fiscalYearBE(nowTH())) {
   if (!CAR_PREFIXES.includes(prefix)) throw Object.assign(new Error(`รหัส CAR ไม่ถูกต้อง (${prefix})`), { status: 400 });
   const re = new RegExp(`^${prefix} (\\d+)/${fy}$`);
+  // ใบที่ถูกลบ (soft delete) มี car_number = NULL แล้ว → เลขนั้นออกใหม่ได้ เหมือนการลบแบบเดิม
   const rows = db.all('SELECT car_number FROM car_log WHERE car_type = ? AND car_number LIKE ?', [carType, `${prefix} %/${fy}`]);
   const max = rows.reduce((m, r) => Math.max(m, Number(re.exec(r.car_number)?.[1] || 0)), 0);
   return `${prefix} ${String(max + 1).padStart(2, '0')}/${fy}`;
@@ -35,7 +36,8 @@ function nextCarNumber(db, prefix, carType, fy = fiscalYearBE(nowTH())) {
 
 // fields: same shape as POST /api/car body (+ car_prefix → auto number when car_number is blank);
 // issuer: { name, dept } (locked identity, optional). Throws {status} 400/409 on bad prefix / duplicate number.
-async function createCar(fields, issuer = {}) {
+// opts.source: system (ออกจากหน้า CAR) | event (Event Class/alarm ออกอัตโนมัติ) | chemlab — ใช้แยกในตัวชี้วัด
+async function createCar(fields, issuer = {}, opts = {}) {
   const db = getDb();
   const {
     car_prefix, car_type, system_type, issue_type,
@@ -71,8 +73,8 @@ async function createCar(fields, issuer = {}) {
        parameter_name, issuer_name, issuer_dept, receiver_name, receiver_dept,
        configparam_id, plant_id, station_code,
        recorded_value, threshold_value, threshold_direction, scenario_id,
-       record_datetime, deadline_at, notes, findings, status_code)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,10)`,
+       record_datetime, deadline_at, notes, findings, status_code, source)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,10,?)`,
     [
       unique_key, car_number, type, system_type || null, issue_type || null,
       parameter_name, issuer.name || issuer_name || null, issuer.dept || issuer_dept || null,
@@ -81,10 +83,12 @@ async function createCar(fields, issuer = {}) {
       f0?.value ?? null, f0?.threshold ?? null, f0 ? f0.direction : (threshold_direction || null), scenario_id || null,
       record_datetime, deadline_at, notes || null,
       findings.length ? JSON.stringify(findings) : null,
+      opts.source || 'system',
     ]
   );
 
   const car = db.get('SELECT * FROM car_log WHERE unique_key = ?', [unique_key]);
+  require('./kpi/events').logCarStep(car.id, '10', { to: 10, actor: issuer.name || issuer_name || null, note: 'ออก CAR' });
 
   let line_sent_at = null;
   try {

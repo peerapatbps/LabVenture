@@ -322,10 +322,10 @@ function CarConfirmDialog({ kind, car, onConfirm, onCancel }) {
             : <span className="w-9 h-9 shrink-0 rounded-full bg-red-100 text-red-600 flex items-center justify-center text-lg">🗑</span>}
           <div>
             <h3 className={`font-semibold ${isLine ? 'text-green-900' : 'text-red-900'}`}>
-              {isLine ? 'ส่งแจ้งเตือน LINE ซ้ำ' : 'ลบ CAR ถาวร'}
+              {isLine ? 'ส่งแจ้งเตือน LINE ซ้ำ' : 'ลบ CAR'}
             </h3>
             <p className={`text-xs ${isLine ? 'text-green-700' : 'text-red-700'}`}>
-              {isLine ? 'ข้อความตามสถานะปัจจุบันจะถูกส่งเข้ากลุ่ม LINE' : 'ลบทั้งใบและประวัติสถานะ — กู้คืนไม่ได้'}
+              {isLine ? 'ข้อความตามสถานะปัจจุบันจะถูกส่งเข้ากลุ่ม LINE' : 'ใบจะหายจากรายการและทะเบียน และเลขใบออกใหม่ได้ — ระบบเก็บประวัติไว้เพื่อการตรวจสอบและตัวชี้วัด'}
             </p>
           </div>
         </div>
@@ -354,7 +354,7 @@ function CarConfirmDialog({ kind, car, onConfirm, onCancel }) {
             className={`px-4 py-2 rounded-lg text-sm font-semibold text-white disabled:opacity-60 flex items-center gap-2
               ${isLine ? 'bg-[#06C755] hover:bg-[#05b14c]' : 'bg-red-600 hover:bg-red-700'}`}>
             {busy && <span className="w-3.5 h-3.5 border-2 border-white/60 border-t-white rounded-full animate-spin" />}
-            {busy ? (isLine ? 'กำลังส่ง…' : 'กำลังลบ…') : (isLine ? 'ส่ง LINE' : 'ลบถาวร')}
+            {busy ? (isLine ? 'กำลังส่ง…' : 'กำลังลบ…') : (isLine ? 'ส่ง LINE' : 'ลบ')}
           </button>
         </div>
       </div>
@@ -608,6 +608,73 @@ function FollowItemsPick({ value, onChange, applicable, done = [] }) {
 
 // ─── Slide panel ──────────────────────────────────────────────────────────
 
+// ── การตามงาน: กดส่ง LINE ซ้ำ = 1 ครั้ง (อัตโนมัติ) + บันทึกการตามนอกระบบ (โทร/เดินไปตาม) ──
+// ใช้วัด Outcome "ลดภาระการตามงานของหัวหน้างาน" (ครั้ง/ปี, บาท/ปี) — /api/kpi/chase · /api/kpi/notifications
+const CHASE_CHANNELS = { phone: 'โทร', walk: 'เดินไปตาม', line: 'LINE ส่วนตัว', other: 'อื่น ๆ' };
+function ChaseLog({ car, canLog }) {
+  const qc = useQueryClient();
+  const [open, setOpen] = useState(false);
+  const [form, setForm] = useState({ channel: 'phone', minutes: '', note: '' });
+  const [err, setErr] = useState('');
+  const { data } = useQuery({
+    queryKey: ['car-chase', car.id],
+    queryFn: () => get(`/api/kpi/notifications?car_id=${car.id}`),
+    staleTime: 30000,
+  });
+  const rows = (data?.rows || []).filter(r => r.kind === 'resend' || r.kind === 'chase');
+  const save = useMutation({
+    mutationFn: () => post('/api/kpi/chase', { car_id: car.id, ...form, minutes: form.minutes === '' ? null : Number(form.minutes) }),
+    onSuccess: () => { setOpen(false); setErr(''); setForm({ channel: 'phone', minutes: '', note: '' }); qc.invalidateQueries({ queryKey: ['car-chase', car.id] }); },
+    onError: e => setErr(e.message || 'บันทึกไม่สำเร็จ'),
+  });
+  if (!rows.length && !canLog) return null;
+  return (
+    <div className="rounded-xl border border-earth-border px-3 py-2 text-sm">
+      <div className="flex items-center gap-2">
+        <span className="font-medium text-earth-ink">การตามงาน</span>
+        <span className="text-xs text-earth-ink3">{rows.length ? `${rows.length} ครั้ง` : 'ยังไม่มี'}</span>
+        {canLog && !open && (
+          <button type="button" onClick={() => setOpen(true)}
+            className="ml-auto px-2 py-0.5 rounded-lg text-xs border border-earth-border bg-white hover:bg-earth-DEFAULT">
+            + บันทึกการตามงาน
+          </button>
+        )}
+      </div>
+      {rows.length > 0 && (
+        <ul className="mt-1 space-y-0.5 text-xs text-earth-ink3">
+          {rows.slice(0, 5).map(r => (
+            <li key={r.id}>
+              {String(r.at).slice(0, 16).replace('T', ' ')} · {r.kind === 'resend' ? 'ส่ง LINE ซ้ำ' : CHASE_CHANNELS[r.channel] || r.channel}
+              {r.actor ? ` · ${r.actor}` : ''}{r.minutes != null ? ` · ${r.minutes} นาที` : ''}{r.note ? ` · ${r.note}` : ''}
+            </li>
+          ))}
+          {rows.length > 5 && <li>… อีก {rows.length - 5} ครั้ง</li>}
+        </ul>
+      )}
+      {open && (
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <select value={form.channel} onChange={e => setForm(f => ({ ...f, channel: e.target.value }))}
+            className="border border-earth-border rounded-lg px-2 py-1 text-xs bg-white">
+            {Object.entries(CHASE_CHANNELS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+          </select>
+          <input type="number" min="0" max="600" placeholder="นาที" value={form.minutes}
+            onChange={e => setForm(f => ({ ...f, minutes: e.target.value }))}
+            className="w-20 border border-earth-border rounded-lg px-2 py-1 text-xs" />
+          <input type="text" placeholder="หมายเหตุ (ไม่บังคับ)" value={form.note}
+            onChange={e => setForm(f => ({ ...f, note: e.target.value }))}
+            className="flex-1 min-w-[8rem] border border-earth-border rounded-lg px-2 py-1 text-xs" />
+          <button type="button" disabled={save.isPending} onClick={() => save.mutate()}
+            className="px-2.5 py-1 rounded-lg text-xs font-medium text-white bg-sky-600 hover:bg-sky-700 disabled:opacity-50">
+            {save.isPending ? 'กำลังบันทึก…' : 'บันทึก'}
+          </button>
+          <button type="button" onClick={() => { setOpen(false); setErr(''); }} className="px-2 py-1 text-xs text-earth-ink3">ยกเลิก</button>
+          {err && <p className="w-full text-xs text-red-600">{err}</p>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function CarSlidePanel({ car, onClose, onUpdate, saving, carUser, onEdit, onDelete, onForward, onReclaim, justForwarded = false }) {
   const code = car.status_code || 10;
   const fd = parseFd(car);
@@ -757,7 +824,7 @@ function CarSlidePanel({ car, onClose, onUpdate, saving, carUser, onEdit, onDele
                   className="px-2.5 py-1 rounded-lg text-xs font-medium border border-earth-border bg-white text-earth-ink hover:bg-earth-DEFAULT">
                   ✎ แก้ไข
                 </button>
-                <button onClick={() => onDelete?.(car)} title="ลบ CAR ถาวร"
+                <button onClick={() => onDelete?.(car)} title="ลบ CAR"
                   className="px-2.5 py-1 rounded-lg text-xs font-medium border border-red-200 bg-red-50 text-red-600 hover:bg-red-100">
                   🗑 ลบ
                 </button>
@@ -778,6 +845,9 @@ function CarSlidePanel({ car, onClose, onUpdate, saving, carUser, onEdit, onDele
             {car.prevention_deadline && <Field label="กำหนดป้องกันเสร็จ" value={fmtDate(car.prevention_deadline)} />}
             {car.followup2_deadline && <Field label="กำหนดติดตาม#2" value={fmtDate(car.followup2_deadline)} />}
           </div>
+
+          {/* การตามงาน (ตัวชี้วัด "ภาระการตามงาน" — CAR Lean proposal) */}
+          <ChaseLog car={car} canLog={!isObserver && code !== 60 && code !== 70} />
 
           {/* ── Section 1 ── */}
           <SecHeader n="1" title="รายละเอียดสิ่งที่ไม่เป็นไปตามข้อกำหนด" active={false} />

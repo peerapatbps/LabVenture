@@ -70,33 +70,48 @@ function buildCarMessage(car, code, note = null) {
 // statusCode can be a number (new system) or legacy string
 // Returns true when LINE accepted the push, false when skipped (not configured); throws on failure
 // note: บรรทัดเสริมท้ายข้อความ (เช่น "ส่งต่อให้ … — เหตุผล …")
-async function pushCarMessage(car, statusCode, note = null) {
-  if (!TOKEN || !GROUP_ID) {
-    console.warn('[LINE] TOKEN or GROUP_ID not configured - skipping push');
-    return false;
-  }
-
+// opts.kind: auto (ส่งตามการเปลี่ยนสถานะ) | resend (กดส่งซ้ำ = การตามงาน) · opts.actor: ผู้กด
+// ทุกครั้งที่ส่ง (สำเร็จ/ไม่สำเร็จ/ข้าม) ลง notification_log — ใช้วัด "ภาระการตามงาน" (CAR Lean proposal)
+async function pushCarMessage(car, statusCode, note = null, opts = {}) {
+  const { logNotification } = require('./kpi/events');
   const code = typeof statusCode === 'number' ? statusCode : {
     issued: 10, responded: 20, approved: 30, validated: 50, closed: 60,
   }[statusCode] ?? 10;
+  const log = (ok, error = null) => logNotification({
+    channel: 'line', kind: opts.kind || 'auto', target_type: 'car', target_id: car?.id, status_code: code,
+    recipient: responsibleText(car), actor: opts.actor || null, ok, error, note,
+  });
 
+  if (!TOKEN || !GROUP_ID) {
+    console.warn('[LINE] TOKEN or GROUP_ID not configured - skipping push');
+    log(false, 'not_configured');
+    return false;
+  }
 
   const lines = buildCarMessage(car, code, note);
 
-  const res = await fetch(LINE_API, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${TOKEN}`,
-    },
-    body: JSON.stringify({ to: GROUP_ID, messages: [{ type: 'text', text: lines }] }),
-  });
+  let res;
+  try {
+    res = await fetch(LINE_API, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${TOKEN}`,
+      },
+      body: JSON.stringify({ to: GROUP_ID, messages: [{ type: 'text', text: lines }] }),
+    });
+  } catch (e) {
+    log(false, e.message);
+    throw e;
+  }
 
   if (!res.ok) {
     const err = await res.text();
     console.error('[LINE] Push failed:', err);
+    log(false, `HTTP ${res.status}`);
     throw new Error(`LINE push failed: ${res.status}`);
   }
+  log(true);
   return true;
 }
 

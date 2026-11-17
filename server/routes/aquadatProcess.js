@@ -348,6 +348,10 @@ router.post('/sync', requireToken, async (req, res) => {
       inserted++;
     }
   }
+  // KPI: ค่าที่ sync มาจาก AquaDAT → ป้ายแหล่งที่มา (ไม่ใช่การบันทึกผ่าน LabVenture ณ เวลานี้)
+  const kpiEvents = require('../services/kpi/events');
+  kpiEvents.stampRecordLog(recordedAt, { source: 'aquadat_sync' });
+  kpiEvents.markSyncedFirstSeen(recordedAt);
 
   persist();
   console.log(`[aquadat/sync] inserted=${inserted} skipped=${skipped}`);

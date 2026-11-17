@@ -35,7 +35,7 @@ async function issueAutoCar(occId) {
   const occ = db.get('SELECT * FROM event_occurrences WHERE id = ?', [occId]);
   const item = ec.rowToEc(db.get('SELECT * FROM event_classes WHERE event_class_id = ?', [occ.event_class_id]));
   try {
-    const car = await createCar(ec.carDraftFromOccurrence(item, occ), AUTO_ISSUER);
+    const car = await createCar(ec.carDraftFromOccurrence(item, occ), AUTO_ISSUER, { source: 'event' });
     db.run("UPDATE event_occurrences SET car_status = 'issued', car_key = ?, car_by = ?, car_at = ? WHERE id = ?",
       [car.unique_key, AUTO_ISSUER.name, nowTH(), occId]);
     console.log(`[alarmWatcher] auto CAR ${car.car_number || car.unique_key} for ${occ.event_class_id} (occurrence #${occId})`);
