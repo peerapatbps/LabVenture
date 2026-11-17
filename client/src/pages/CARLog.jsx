@@ -1470,7 +1470,19 @@ export default function CARLog() {
   const { data: cars = [], isLoading } = useQuery({
     queryKey: ['cars'],
     queryFn: () => get('/api/car'),
+    refetchInterval: 30_000,          // auto refresh — คนอื่นออก/ตอบ/อนุมัติ CAR จะเห็นภายใน 30 วิ
+    refetchIntervalInBackground: false,
+    staleTime: 10_000,
   });
+
+  // modal ที่เปิดอยู่ถือ object เดิมไว้ → sync กับข้อมูลล่าสุดหลัง refetch (ไม่งั้นสถานะใน modal ค้าง)
+  useEffect(() => {
+    if (!selectedCar) return;
+    const fresh = cars.find(c => c.id === selectedCar.id);
+    if (fresh && fresh !== selectedCar && JSON.stringify(fresh) !== JSON.stringify(selectedCar)) {
+      setSelectedCar(fresh);
+    }
+  }, [cars]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   // Deep link /car?key=<unique_key> (from chem-lab case) → open that CAR once the list is loaded
   const [searchParams, setSearchParams] = useSearchParams();
