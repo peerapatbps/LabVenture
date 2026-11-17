@@ -1,79 +1,118 @@
-# Handoff 18 พ.ย. 2569 — KPI/Outcome (CAR Lean) + BellBeast /KpiQuery
+# Handoff 18 พ.ย. 2569 — KPI/Outcome (CAR Lean) · BellBeast /KpiQuery · deploy Fullscale_V3
 
-ตอบผู้ใช้เป็นภาษาไทยเสมอ (ดู memory `feedback_reply_thai.md`)
+ตอบผู้ใช้เป็นภาษาไทยเสมอ (memory `feedback_reply_thai.md`)
 
-## งานนี้คืออะไร
-ทำระบบวัด Output/Outcome ตาม `C:\Users\peera\OneDrive\Desktop\รวมร่าง\OPA\CAR_Lean_Proposal.pptx` ครบ 4 phase แล้ว (17 พ.ย. 2569) แบ่งเป็น 3 ชั้น
-- **L1 Event** (append-only): ผู้ทำและเวลาของแต่ละขั้น CAR, LINE/การตามงาน, เวลาแรกที่ระบบเห็นค่า
-- **L2 Fact** (rebuild ได้): episode หลุดเกณฑ์, CAR facts, รอบบันทึก
-- **L3 Metric** (snapshot): ค่าวัด 11 ตัว เทียบ baseline
+## Session ถัดไป: คุยว่า KPI "วัดอย่างไร" และ "อ่านค่าอย่างไร"
+ผู้ใช้จะเสนอที่ประชุม ผอ.ฝ่าย และต้องรายงานผล 3 เดือนเทียบ baseline เป้าหมายคือให้ผู้ใช้เข้าใจและตกลงนิยามได้ ไม่ใช่เขียนโค้ดเพิ่ม
+**ยังไม่ต้องแก้โค้ด** จนกว่าผู้ใช้ขอ
 
-หน้าสืบค้นอยู่ที่ BellBeast เมนู **KpiQuery** ถัดจาก DailyReport
+### ต้องเปิดก่อนคุย
+1. [docs/kpi_decision_log.md](../docs/kpi_decision_log.md) อ่าน 3 หัวข้อนี้
+   - "ตัวชี้วัด (def_version 1)" — ตาราง 11 ตัว
+   - "การตัดสินใจ (D-xx)" — D-01..D-29
+   - "ยังไม่ได้ทำ / ต้องตัดสินใจต่อ"
+2. `server/services/kpi/definitions.js` — ชื่อ ทิศทาง (ยิ่งต่ำ/สูงยิ่งดี) วิธีรวม (ratio/mean/sum) และคำอธิบาย
+3. `server/services/kpi/metrics.js` → `EMITTERS` — สูตรจริงของแต่ละตัว: นับอะไรเป็นตัวตั้ง/ตัวหาร และลงช่วงเวลาไหน
+4. `server/services/kpi/facts.js` — กติกา episode (เกินครั้งแรก = น้ำเงิน, เกินซ้ำ = แดง), เวลาแต่ละขั้นของ CAR, สถานะรอบบันทึก
+5. หน้า `http://localhost:443/KpiQuery` (แท็บ KPI) ซึ่งเป็นตัวที่ผู้ใช้เห็นจริง
+   - แต่ละการ์ดแสดง: ค่าปัจจุบัน, baseline, ▲▼ ดีขึ้น/แย่ลง, ตัวตั้ง/ตัวหาร
+   - ใต้การ์ดมีกราฟแนวโน้ม และแท็บ "นิยาม / การคำนวณ"
 
-**อ่านก่อนแตะ `server/services/kpi/*`:** [docs/kpi_decision_log.md](../docs/kpi_decision_log.md)
-- log งานแต่ละ phase
-- การตัดสินใจ D-01..D-29 (ทางเลือก, สิ่งที่เลือก, เหตุผล)
-- ตารางนิยามตัวชี้วัด
-- ตัวอย่างเรียก API
-- สิ่งที่ทดสอบแล้ว และสิ่งที่ยังค้าง
+### จุดที่ผู้ใช้น่าจะสับสน (เตรียมอธิบาย)
 
-ไม่ต้องอธิบายซ้ำในไฟล์นี้
+**% CAR ปิดทันกำหนด**
+- นับเฉพาะใบที่**ครบกำหนดแล้ว** และลงช่วงเวลาตามวันครบกำหนด
+- ใบที่ยังไม่ครบกำหนดยังไม่เข้าตัวหาร จึงเห็นค่าว่างได้ แม้ใบจะปิดไปแล้ว
+- ตัวอย่างจริง: ใบทดสอบ CQ 01/2570 ปิด 17/11 แต่ครบกำหนด 25/11 ตอนนี้ค่ายังว่าง
 
-## สถานะ commit
-- **LabVenture:** branch `car-workflow` (commit ที่ตามหลัง `143eeaa`, ข้อความขึ้นต้น `feat(kpi)`)
-- **BellBeast:** `C:\Users\peera\OneDrive\Desktop\BellBeast\BellBeast`, branch `Crystal`
-- ยังไม่ push ทั้งสอง repo ให้ push เมื่อผู้ใช้สั่งเท่านั้น
-- ดูไฟล์ที่เปลี่ยนด้วย `git show --stat HEAD` ในแต่ละ repo
+**เวลาตั้งแต่พบถึงปิด CAR (ชม.)**
+- เวลา "พบ" = ค่าที่เร็วกว่าระหว่าง `record_datetime` กับเวลาเริ่ม episode ที่ผูกกับใบ (D-12)
+- ใบที่ตีกลับ (70) จัดการตาม D-13
+- ใบทดสอบได้ 152 ชม.
 
-## แผนที่ไฟล์ (ย่อ)
+**ตัวชี้วัดแบบนับจำนวน (sum) เช่น ครั้งที่ตามงาน, ปัญหาที่ถูกแก้ก่อนลาม**
+- เทียบกับ baseline เป็น "ต่อปี" (`per_year` / `baseline_per_year`)
+- ตัวที่ยิ่งมากยิ่งดีไม่แสดง ▲▼ (D-24)
 
-**LabVenture**
-- `server/services/kpi/`
-  - `schema.js` — DDL, trigger, migration
-  - `events.js` — `logCarStep`, `logNotification`, `stampRecordLog`
-  - `facts.js` — episodes, car facts, slot facts
-  - `definitions.js`, `metrics.js` — ตัวชี้วัด 11 ตัว และ `summarize`
-  - `baseline.js` — นำเข้า DailyLab / CSV CAR กระดาษ / ค่ากรอกเอง
-  - `index.js` — `runKpi`, scheduler
-  - `config.js`
-- `server/routes/kpi.js` → `/api/kpi/*`
-- `client/src/pages/CARLog.jsx` — component `ChaseLog` (ปุ่ม "+ บันทึกการตามงาน" ในแผง CAR)
+**% เหตุการณ์สีแดงที่มี CAR**
+- จะต่ำกว่าความจริง เพราะ CAR ที่ออกจากหน้า CAR มักไม่มี `configparam_id` จึงจับคู่อัตโนมัติไม่ได้ (D-11)
+- ต้องผูกด้วยมือผ่าน `POST /api/kpi/episodes/link` ซึ่งยังไม่มีหน้าจอ
 
-**BellBeast**
-- `BellBeast/Pages/KpiQuery.cshtml(.cs)`
-- `BellBeast/wwwroot/js/kpiquery.js`
-- `_Layout.cshtml`, `Program.cs` — เพิ่ม `AllowAnonymousToPage("/KpiQuery")`
+**บาท/ปี (ต้นทุนการตามงาน)**
+- ยังว่าง เพราะ `kpi.labor_rate_thb_per_hour = null` โดยเจตนา (D-19)
+- ห้ามใส่ตัวเลขสมมติ
 
-## กติกาใหม่ที่ต้องรักษา (มีใน CLAUDE.md แล้ว)
-- ลบ CAR เป็น soft delete ทุก query ที่ list `car_log` ต้องมี `deleted_at IS NULL`
-- เปลี่ยนสถานะ CAR ผ่าน `logCarStep()` เท่านั้น ห้าม `INSERT INTO car_steps` ตรงๆ
-- trigger ใช้ `WHERE NOT EXISTS` ไม่ใช้ `OR IGNORE` เพราะ `INSERT OR REPLACE` ของ statement ภายนอกจะทับ (D-02 ใน log)
+**% บันทึกตรงเวลา**
+- ตรงเวลา = สิ้นสุดช่วงรอบ + `on_time_grace_min` 60 นาที (D-14)
+- ค่าจาก AquaDAT ที่ระบบเห็นช้ากว่ากำหนดเกิน 24 ชม. นับเป็น "ไม่ทราบเวลา" และไม่เข้าตัวหาร (D-15)
+- ยังไม่ครอบคลุม node ของ Operator (D-16)
 
-## ยังไม่ได้ verify
-- ยังไม่ได้รันกับ LabVenture (:8889) และ BellBeast (:443) ตัวจริง ทดสอบแค่ harness กับสำเนา DB ใน `%TEMP%\claude\kpitest`
-- ตัว deploy จริงรันจาก `Fullscale_V2` ซึ่งไม่ได้แตะ
-- ยังไม่ได้ดูปุ่ม ChaseLog ในแผง CAR บนจอจริง ผ่านแค่ `vite build`
+**ช่วงเริ่มวัด**
+- `kpi.start_date` ยังเป็น null ระบบจึงเริ่มนับจากวันแรกที่มีข้อมูล (D-17)
+- ผู้ใช้ต้องตั้งเป็นวันที่ได้มติ
 
-## งานถัดไปที่เป็นไปได้ (ผู้ใช้ยังไม่ได้สั่ง)
-1. รันของจริงแล้วเปิด `/KpiQuery` ตรวจว่า proxy `/labventure/api/kpi/*` ทำงาน (job KPI รันครั้งแรก 30 วินาทีหลังสตาร์ต)
-2. UI นำเข้า baseline (ตอนนี้มีแค่ API `POST /api/kpi/baseline/{dailylab,cars,metric}`) และ UI ผูก CAR↔episode ด้วยมือ (`POST/DELETE /api/kpi/episodes/link`)
-   - D-11: CAR จากหน้า CAR มักไม่มี `configparam_id` ทำให้ % red-with-CAR ต่ำ
-3. ack จากจอ เพื่อวัด "1.5 นาที" ตาม proposal (ยังไม่มี event ให้วัด)
-4. on-time % ยังไม่ครอบคลุม node ของ Operator
+**baseline**
+- ยังไม่ได้นำเข้าบนเครื่อง V3 การ์ดจึงขึ้น "baseline: ยังไม่มี"
+- นำเข้าได้ 3 ทาง ผ่าน API เท่านั้น: DailyLab xlsx, CSV ทะเบียน CAR กระดาษ, ค่าที่กรอกเอง (ตัวอย่างอยู่ใน log หัวข้อ "วิธีใช้งาน")
 
-**สิ่งที่ผู้ใช้ต้องตั้งเอง** (`server/config/app_settings.json` → `kpi`)
-- `start_date` — วันได้มติ
-- `labor_rate_thb_per_hour` — เว้น null ไว้โดยเจตนา ห้ามใส่ตัวเลขสมมติ
+**การคำนวณ**
+- คำนวณทุก 60 นาที และ 30 วินาทีหลังสตาร์ต LabVenture
+- ปุ่ม "คำนวณใหม่ทั้งหมด" ในแท็บนิยาม ต้อง login Admin
 
-## ข้อควรระวัง
-- D-29: ตีความ "หน้าสืบค้น" ว่าเป็นหน้าสืบค้นตัวชี้วัดของ proposal นี้ ถ้าผู้ใช้หมายถึงอย่างอื่นให้ถามก่อน
-- เครื่อง deploy ตั้งปฏิทิน พ.ศ. ฝั่ง C# ใช้ `CultureInfo.InvariantCulture` ฝั่ง JS ใช้ `toISOString` เสมอ
-- ถ้าเครื่อง deploy ขาดข้อมูล ให้เติมข้อมูลผ่าน browser ไม่ใช่แก้โค้ด (memory `feedback_data_fix_not_code.md`)
-- harness ทดสอบเก่าใน `%TEMP%\claude\kpitest` ใช้พอร์ต 8897/8898 ปิดหมดแล้ว ปิด LINE env ไว้กันส่งจริง
+**ข้อมูลทดสอบปนอยู่ในตัวเลขจริงของ V3**
+- CAR **CQ 01/2570** (รหัส `31171d1c-cd68`) เป็นใบทดสอบ
+- ใบนี้ทำให้ตัวเลขเหล่านี้มีค่า: จำนวนที่ออก = 1, ตามงาน = 1, พบถึงปิด = 152 ชม.
+- ถ้าจะใช้ตัวเลขจริง ให้ลบที่หน้า CAR (soft delete)
+
+### คำถามที่ผู้ใช้อาจต้องตัดสินใจ (ยังเปิดอยู่)
+- วันเริ่มวัดผล (`start_date`), อัตราค่าแรง, และเป้า (`kpi.targets`) ของแต่ละตัว
+- จะผูก CAR กับเหตุการณ์ด้วยมือไหม หรือจะบังคับให้ฟอร์ม CAR ใส่ configparam
+- ตัวชี้วัด "ตอบสนอง 1.5 นาทีจากจอ" ยังวัดไม่ได้ เพราะยังไม่มี event ack
+- ถ้าเปลี่ยนนิยาม ให้เพิ่ม `DEF_VERSION` ใน `services/kpi/config.js` อย่าเขียนทับของเดิม (D-22)
+
+## สถานะงาน (ณ 18 พ.ย. 2569)
+
+| repo / ที่ | สถานะ |
+|---|---|
+| LabVenture `car-workflow` | `9fce6fd` feat(kpi) — L1/L2/L3 + `/api/kpi/*` + ChaseLog + decision log |
+| BellBeast `Crystal` | `44cdd2d` หน้า KpiQuery · `c3428c7` แท็บ CAR Log (ค่าเริ่มต้น) พร้อมแผงรายละเอียด |
+| Fullscale_V3 | publish ทั้งสองตัวแล้ว ตรวจบน `localhost:443/KpiQuery` ใช้งานได้ |
+
+ยังไม่ได้ push ทั้งสอง repo ให้ push เมื่อผู้ใช้สั่งเท่านั้น
+
+### Session นี้ทำอะไรเพิ่ม (นอกเหนือจาก 9fce6fd)
+
+**1. Publish ไป `C:\Users\peera\OneDrive\Desktop\Fullscale_V3`**
+- `DEPLOY_LabVenture`
+  - `client/dist` เก่าย้ายไปเป็น `dist.bak_20261118`
+  - ไฟล์โค้ด server ทับด้วยของ repo หลังตรวจแล้วว่าไฟล์บน deploy ตรงกับ commit เก่าทุกไฟล์
+  - `app_settings.json` เติมแค่บล็อก `kpi`
+- ไฟล์ที่**ไม่ทับ** เพราะแก้เฉพาะบนเครื่อง: `scenarios/scenario_flood.json`, `.env`, `*.db`, `data/`, `package-lock.json`
+- `BellBeast_proj`
+  - publish แบบใช้ .NET ที่ติดตั้งในเครื่อง (`dotnet publish -c Release --self-contained false`)
+  - คัดลอกทับทุกไฟล์ ยกเว้น `appsettings*.json` และ `App_Data`
+
+**2. แท็บ CAR Log ใน KpiQuery** (BellBeast `c3428c7`)
+- ดูอย่างเดียว ใช้ `GET /labventure/api/car`, `/api/car/steps/:id`, `/api/kpi/notifications?car_id=`
+- ลิงก์ตรง `#kpi` และ `#car=<unique_key>`
+- ไม่ login ก็เห็นทุกใบ เพราะ `roleFilter` ของ LabVenture คืนทั้งหมดเมื่อไม่มี cookie ผู้ใช้ยังไม่ได้ตัดสินว่าจะจำกัดหรือไม่
+
+**3. สร้าง CAR ทดสอบเปิด→ปิดใน DB ของ V3** โดยไม่ส่ง LINE
+- สคริปต์ใช้ `createCar` / `logCarStep` / `logNotification` ของระบบ และ stub `line.js`
+- ขั้นตอนครบ 10→20→30→40→50→60 ใช้ชื่อบัญชีโหมด Dev ของแต่ละกลุ่ม
+- เวลาย้อนหลังเป็น 11–17 พ.ย. เพื่อให้ไทม์ไลน์อ่านง่าย
+- ต้องหยุด LabVenture ก่อนเขียน DB เพราะ node-sqlite3-wasm เขียนไฟล์ตรง
+
+## กติกาที่ต้องรักษา (มีใน CLAUDE.md แล้ว)
+- ลบ CAR เป็น soft delete ทุก query ที่ list `car_log` ต้องกรอง `deleted_at IS NULL`
+- เปลี่ยนสถานะ CAR ผ่าน `logCarStep()` เท่านั้น
+- V3 ตั้ง LINE ไว้จริง ทุกครั้งที่เปลี่ยนสถานะ CAR ผ่าน API จะส่ง LINE เข้ากลุ่ม ถ้าจะสร้างข้อมูลทดสอบต้องถามผู้ใช้ก่อน
+- เครื่อง deploy ตั้งปฏิทิน พ.ศ. ฝั่ง C# ใช้ `InvariantCulture` ฝั่ง JS ใช้ `toISOString`
+- ถ้าเครื่อง deploy ขาดข้อมูล ให้เติมข้อมูล ไม่ใช่แก้โค้ด (memory `feedback_data_fix_not_code.md`)
 
 ## Suggested skills
-- `run` — เปิด LabVenture/BellBeast ตัวจริงเพื่อ verify ข้อ 1
-- `code-review` (medium) — รีวิว commit `feat(kpi)` ก่อน merge เข้า master
-- `dataviz` — ถ้าแก้กราฟแนวโน้มหรือ tile ใน `kpiquery.js`
-- `frontend-design` — ถ้าทำ UI นำเข้า baseline / ผูก CAR
-- `grill-me` — ถ้าผู้ใช้อยากทบทวนนิยามตัวชี้วัดก่อนเสนอ ผอ.ฝ่าย
+- `grill-me` — ไล่ถามผู้ใช้ทีละข้อจนนิยาม KPI ชัด เหมาะกับหัวข้อ session ถัดไปที่สุด
+- `dataviz` — ถ้าจะปรับการ์ดหรือกราฟให้อ่านค่าง่ายขึ้น
+- `management-talk` — ถ้าผู้ใช้อยากได้คำอธิบาย KPI สำหรับ ผอ.ฝ่าย
+- `pptx` — ถ้าจะทำสไลด์อธิบายการวัด/อ่านค่า ไฟล์ proposal เดิมอยู่ที่ `C:\Users\peera\OneDrive\Desktop\รวมร่าง\OPA\CAR_Lean_Proposal.pptx`
+- `run` — ถ้าต้องเปิดระบบดูค่าจริง (V3 สตาร์ตด้วย `START_FULLSCALE_LOCALHOST` ซึ่งต้องใช้สิทธิ์ admin)
