@@ -209,6 +209,126 @@ function PrintModal({ date, weekly, onClose }) {
   );
 }
 
+// ── ส่งรายงานขึ้นระบบผู้บริหาร (172.16.198.150) — เลือกเอกสาร → ยืนยัน → POST /api/mgmt-upload/send ──
+export function SendToMgmtButton({ date, weekly, className = '' }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button onClick={() => setOpen(true)} title="ส่งไฟล์รายงานขึ้นระบบรายงานผู้บริหาร"
+        className={`px-4 py-1.5 rounded-lg text-sm font-bold border border-indigo-700 text-white bg-indigo-700 hover:bg-indigo-800 transition-colors touch-target ${className}`}>
+        📤 ส่งรายงาน
+      </button>
+      {open && <SendModal date={date} weekly={weekly} onClose={() => setOpen(false)} />}
+    </>
+  );
+}
+
+function SendModal({ date, weekly, onClose }) {
+  const [doc, setDoc] = useState(weekly ? 'algae' : 'daily');
+  const [algaeDate, setAlgaeDate] = useState(null);
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const [done, setDone] = useState(null);
+
+  useEffect(() => {
+    const onKey = e => { if (e.key === 'Escape' && !busy) onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [busy, onClose]);
+
+  const targetDate = doc === 'algae' ? algaeDate : date;
+  const docTitle = DOCS.find(d => d.key === doc)?.title;
+  const reportType = doc === 'algae' ? 'Algae Report' : 'Daily Report';
+  const canPick = doc !== 'algae' || !!algaeDate;
+
+  async function send() {
+    setBusy(true); setErr('');
+    try {
+      const r = await post('/api/mgmt-upload/send', { type: doc, date: targetDate });
+      setDone(r);
+    } catch (e) {
+      setErr('ส่งไม่สำเร็จ: ' + e.message);
+    } finally { setBusy(false); }
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4" onClick={() => !busy && onClose()}>
+      <div className="bg-earth-card rounded-xl shadow-xl w-full max-w-lg max-h-[90vh] flex flex-col text-sm" onClick={e => e.stopPropagation()}>
+        <div className="px-4 py-3 border-b border-earth-border flex items-center justify-between">
+          <div className="font-bold text-earth-ink text-base">Upload รายงาน</div>
+          <span className="text-xs text-earth-ink3">{targetDate ? `วันที่ ${thaiShort(targetDate)} ${+targetDate.slice(0, 4) + 543}` : 'ยังไม่ได้เลือกวัน'}</span>
+        </div>
+
+        <div className="flex-1 overflow-y-auto px-4 py-3">
+          {done ? (
+            <div className="rounded bg-green-50 border border-green-300 text-green-800 px-3 py-3">
+              ✅ ส่ง <strong>{done.reportType}</strong> ขึ้นระบบผู้บริหารแล้ว
+              <div className="text-[11px] mt-1 text-green-700">ไฟล์ {done.filename} · {Math.round((done.bytes || 0) / 1024)} KB · ระบบปลายทางเปลี่ยนชื่อไฟล์ให้อัตโนมัติตามวัน+ประเภท</div>
+            </div>
+          ) : confirming ? (
+            <div className="space-y-3">
+              <div className="rounded-lg border border-earth-border overflow-hidden">
+                <table className="w-full">
+                  <tbody>
+                    {[['เอกสาร', docTitle], ['ประเภทในระบบ', reportType],
+                      ['วันที่', `${thaiShort(targetDate)} ${+targetDate.slice(0, 4) + 543}`], ['ปลายทาง', 'http://172.16.198.150/']].map(([k, v]) => (
+                      <tr key={k} className="border-b border-earth-border last:border-0">
+                        <td className="px-3 py-1.5 text-earth-ink3 w-32">{k}</td>
+                        <td className="px-3 py-1.5 font-semibold text-earth-ink">{v}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div className="rounded bg-amber-50 border border-amber-300 text-amber-800 px-3 py-2 text-xs">
+                ⚠️ ไฟล์จะถูกอัปโหลดขึ้นระบบและ<strong>ผู้บริหารจะเห็นทันที</strong> — ตรวจวันที่/ประเภทให้ถูกก่อนยืนยัน
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="text-xs font-semibold text-earth-ink2 mb-1.5">เลือกเอกสาร</div>
+              <div className="space-y-1.5">
+                {DOCS.map(d => (
+                  <label key={d.key} className={`flex items-start gap-2 rounded-lg border px-3 py-2 cursor-pointer ${doc === d.key ? 'border-earth-ink bg-earth' : 'border-earth-border hover:bg-earth'}`}>
+                    <input type="radio" name="send-doc" className="mt-0.5" checked={doc === d.key} onChange={() => setDoc(d.key)} />
+                    <span>
+                      <span className="block font-semibold text-earth-ink">{d.title}</span>
+                      <span className="block text-xs text-earth-ink3">{d.desc}</span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+              {doc === 'algae' && <AlgaeCalendar refDate={date} value={algaeDate} onChange={setAlgaeDate} />}
+            </>
+          )}
+        </div>
+
+        <div className="px-4 py-3 border-t border-earth-border flex items-center justify-end gap-2">
+          <span className="mr-auto text-xs">
+            {err ? <span className="text-red-600">{err}</span>
+              : done ? null
+              : !canPick ? <span className="text-earth-ink3">เลือกวันที่มีข้อมูลจากปฏิทิน</span> : null}
+          </span>
+          {done ? (
+            <button onClick={onClose} className="px-3 py-1.5 rounded-lg bg-green-700 text-white font-bold hover:bg-green-800">ปิด</button>
+          ) : confirming ? (
+            <>
+              <button onClick={() => setConfirming(false)} disabled={busy} className="px-3 py-1.5 rounded-lg border border-earth-border text-earth-ink2 hover:bg-earth disabled:opacity-50">ย้อนกลับ</button>
+              <button onClick={send} disabled={busy} className="px-3 py-1.5 rounded-lg bg-indigo-700 text-white font-bold hover:bg-indigo-800 disabled:opacity-50">{busy ? 'กำลังส่ง...' : 'ยืนยันส่ง'}</button>
+            </>
+          ) : (
+            <>
+              <button onClick={onClose} className="px-3 py-1.5 rounded-lg border border-earth-border text-earth-ink2 hover:bg-earth">ยกเลิก</button>
+              <button onClick={() => setConfirming(true)} disabled={!canPick} className="px-3 py-1.5 rounded-lg bg-indigo-700 text-white font-bold hover:bg-indigo-800 disabled:opacity-50">ถัดไป</button>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ── ปฏิทินสาหร่าย: แสดงวันที่มีข้อมูล (เลือกได้เฉพาะวันนั้น) ─────────────────
 const WEEKDAYS = ['จ', 'อ', 'พ', 'พฤ', 'ศ', 'ส', 'อา'];
 const THAI_MON_FULL = ['มกราคม', 'กุมภาพันธ์', 'มีนาคม', 'เมษายน', 'พฤษภาคม', 'มิถุนายน', 'กรกฎาคม', 'สิงหาคม', 'กันยายน', 'ตุลาคม', 'พฤศจิกายน', 'ธันวาคม'];

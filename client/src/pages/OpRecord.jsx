@@ -2966,7 +2966,7 @@ export default function OpRecord() {
   const [activeTopic, setActiveTopic]     = useState(null);
   const [history, setHistory]             = useState({});
   const [historyLoading, setHistoryLoading] = useState(false);
-  const [stage, setStage]                 = useState(1);
+  const [stage, setStage]                 = useState(null); // null = ยังไม่รู้ (รอ /stage ครั้งแรก)
   const [showLoginOverlay, setShowLoginOverlay] = useState(false);
   const prevStageRef = useRef(1);
   const hadNonNormalStageRef = useRef(false);

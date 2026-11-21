@@ -632,47 +632,41 @@ router.post('/record', async (req, res) => {
 
   const stage = getStage();
 
-  if (stage === 2) {
-    return res.status(503).json({
-      error: 'ระบบกำลัง sync ข้อมูลกับ Aquadat กรุณารอสักครู่',
-      stage,
-    });
-  }
+  const token = req.cookies?.aquadat_token;
+  if (!token) return res.status(401).json({ error: 'Not authenticated' });
 
-  if (stage === 0) {
-    try {
-      const result = await forwardToUroboros(records, station_id);
-      return res.json({ ...result, stage, routed_to: 'uroboros' });
-    } catch (err) {
-      console.error('[operator/record] forward to uroboros failed:', err.message);
-      return res.status(502).json({ error: 'ไม่สามารถบันทึกข้อมูล offline ได้', detail: err.message });
-    }
-  }
-
-  // Stage 1: write to Aquadat (bypass tokens route to Uroboros instead)
+  let isBypassToken = false;
   try {
-    const token = req.cookies?.aquadat_token;
-    if (!token) return res.status(401).json({ error: 'Not authenticated' });
-
-    let isBypassToken = false;
-    try {
-      const parts = token.split('.');
-      if (parts.length === 3) {
-        const p = JSON.parse(Buffer.from(parts[1], 'base64url').toString());
-        isBypassToken = !!p.bypass;
-      }
-    } catch {}
-
-    if (isBypassToken) {
-      const result = await forwardToUroboros(records, station_id);
-      return res.json({ ...result, stage, routed_to: 'uroboros' });
+    const parts = token.split('.');
+    if (parts.length === 3) {
+      const p = JSON.parse(Buffer.from(parts[1], 'base64url').toString());
+      isBypassToken = !!p.bypass;
     }
+  } catch {}
 
-    await writeData(token, records);
-    return res.json({ ok: true, saved: records.length, station_id, stage, routed_to: 'aquadat' });
+  // เขียน AquaDAT โดยตรงได้ก็ต่อเมื่อ stage 1 + มี token จริง (ไม่ใช่ bypass).
+  // นอกนั้น — offline(0) / syncing(2) / bypass — บันทึกผ่าน Uroboros ซึ่งเป็นที่พัก
+  // ข้อมูล offline และ sync กลับเข้า AquaDAT เองเมื่อ stage กลับมา (ไม่ hard-fail/503
+  // ตอน ping เด้ง เพื่อไม่ให้ workflow สะดุดและข้อมูลไม่หาย)
+  if (stage === 1 && !isBypassToken) {
+    try {
+      await writeData(token, records);
+      return res.json({ ok: true, saved: records.length, station_id, stage, routed_to: 'aquadat' });
+    } catch (err) {
+      // AquaDAT ล่มชั่วคราว (เช่น ping เพิ่งเด้ง 1→0) → ไม่ทิ้งข้อมูล, buffer ไป Uroboros แทน
+      console.error('[operator/record] aquadat write failed, buffering to uroboros:', err.message);
+    }
+  }
+
+  // Buffer path: offline / syncing / bypass / AquaDAT เขียนไม่สำเร็จ
+  try {
+    const result = await forwardToUroboros(records, station_id);
+    const ok = result?.ok !== false;
+    if (!ok) return res.status(502).json({ error: result?.error || 'บันทึกผ่าน Uroboros ไม่สำเร็จ', stage, routed_to: 'uroboros' });
+    return res.json({ ...result, ok: true, saved: records.length, station_id, stage, routed_to: 'uroboros' });
   } catch (err) {
-    console.error('[operator/record] aquadat write failed:', err.message);
-    return res.status(502).json({ error: err.message });
+    console.error('[operator/record] forward to uroboros failed:', err.message);
+    return res.status(502).json({ error: 'ไม่สามารถบันทึกข้อมูลได้ (AquaDAT และ Uroboros ไม่ตอบสนอง)', detail: err.message, stage });
   }
 });
 

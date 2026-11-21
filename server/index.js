@@ -30,6 +30,7 @@ app.use('/api/aquadat', require('./routes/aquadatProcess'));
 app.use('/api/chem-intake', require('./routes/chemIntake'));
 app.use('/api/chem-lab', require('./routes/chemLab'));
 app.use('/api/algae', require('./routes/algae'));
+app.use('/api/mgmt-upload', require('./routes/mgmtUpload'));   // ส่งรายงานขึ้นระบบผู้บริหาร 172.16.198.150
 app.use('/api/lab', require('./routes/labChart'));
 app.use('/api/test', require('./routes/test'));
 app.use('/api/operator', require('./routes/operator'));

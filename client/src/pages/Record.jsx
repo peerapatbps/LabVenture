@@ -5,7 +5,7 @@ import { get, post } from '../api.js';
 import { isSuperadmin, canOpenPage } from '../config/pageAccess.js';
 import { initRefDate, setRefDate, confirmNonToday } from '../utils/refDate.js';
 import DateSyncBar from '../components/DateSyncBar.jsx';
-import ExportBar, { DosingSyncButton } from '../components/PrintReport.jsx';
+import ExportBar, { DosingSyncButton, SendToMgmtButton } from '../components/PrintReport.jsx';
 
 const SLOTS_2H = ['01:00','03:00','05:00','07:00','09:00','11:00','13:00','15:00','17:00','19:00','21:00','23:00'];
 const SLOTS_4H = new Set(['01:00','05:00','09:00','13:00','17:00','21:00']);
@@ -364,7 +364,7 @@ export default function Record() {
   const [syncing, setSyncing] = useState(false);
   const [syncMsg, setSyncMsg] = useState(null);
   const qc = useQueryClient();
-  const [stage, setStage] = useState(1);
+  const [stage, setStage] = useState(null); // null = ยังไม่รู้ (รอ /stage ครั้งแรก) — อย่า assume ว่าออนไลน์
   const autoSwitchFiredRef = useRef(false);
   // true เมื่อ user เลือกหลักเวลาเอง (หรือมาจาก ?slot=) → หยุด auto-follow นาฬิกา
   // reset เองเมื่อ F5 หรือออกไปหน้าอื่นแล้วกลับมา (component remount)
@@ -794,12 +794,12 @@ export default function Record() {
           <p className="text-xs text-earth-ink3">เลือกรอบเวลา</p>
           <div className="flex items-center gap-2">
             <span className={`flex items-center gap-1 text-xs font-medium ${
-              stage === 0 ? 'text-red-500' : stage === 2 ? 'text-amber-500' : 'text-emerald-600'
+              stage == null ? 'text-earth-ink3' : stage === 0 ? 'text-red-500' : stage === 2 ? 'text-amber-500' : 'text-emerald-600'
             }`}>
               <span className={`inline-block w-2 h-2 rounded-full ${
-                stage === 0 ? 'bg-red-500' : stage === 2 ? 'bg-amber-400' : 'bg-emerald-500'
+                stage == null ? 'bg-gray-300' : stage === 0 ? 'bg-red-500' : stage === 2 ? 'bg-amber-400' : 'bg-emerald-500'
               }`} />
-              {stage === 0 ? 'ออฟไลน์' : stage === 2 ? 'ซิงค์' : 'AquaDAT'}
+              {stage == null ? '…' : stage === 0 ? 'ออฟไลน์' : stage === 2 ? 'ซิงค์' : 'AquaDAT'}
             </span>
             {(queueCount > 0 || excelQueueCount > 0) && (
               <button
@@ -875,6 +875,7 @@ export default function Record() {
           })()}
           <DosingSyncButton key={'dose' + selectedDate} date={selectedDate} className="ml-auto" />
           <ExportBar key={selectedDate} date={selectedDate} weekly={selectedSlot === WEEKLY_SLOT} />
+          <SendToMgmtButton key={'send' + selectedDate} date={selectedDate} weekly={selectedSlot === WEEKLY_SLOT} />
         </div>
         {scenario && (
           <p className="text-xs text-blue-600">เกณฑ์: <strong>{scenario.name}</strong>{scenario.epidemic && ' + โหมดโรคระบาด'}{scenario.rev > 1 && ` (rev ${scenario.rev})`}</p>
