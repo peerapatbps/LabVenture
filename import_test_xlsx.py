@@ -205,8 +205,12 @@ with opener.open(bypass_req) as r:
     result = json.loads(r.read())
     print(f'Login: {result}')
 
-# 2. Write records
-payload = json.dumps({'records': records, 'plant_id': 2}).encode('utf-8')
+# 2. Write records — bypass ต้องระบุผู้บันทึกจาก whitelist กลุ่ม 1 (กรณีที่ 4); ใช้ชื่อแรกในรายชื่อ
+with opener.open(f'{BASE_URL}/api/write/recorders') as r:
+    recorders = json.loads(r.read())
+if not recorders:
+    sys.exit('ไม่มีรายชื่อใน Whitelist CAR กลุ่ม 1 — เพิ่มที่หน้า Config › Whitelist ก่อน')
+payload = json.dumps({'records': records, 'plant_id': 2, 'recorder_name': recorders[0]['name']}).encode('utf-8')
 write_req = urllib.request.Request(
     f'{BASE_URL}/api/write/nodes',
     data=payload,

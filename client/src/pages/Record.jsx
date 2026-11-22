@@ -1,10 +1,11 @@
 ﻿import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { get, post } from '../api.js';
 import { isSuperadmin, canOpenPage } from '../config/pageAccess.js';
 import { initRefDate, setRefDate, confirmNonToday } from '../utils/refDate.js';
 import DateSyncBar from '../components/DateSyncBar.jsx';
+import ReloginModal from '../components/ReloginModal.jsx';
 import ExportBar, { DosingSyncButton, SendToMgmtButton } from '../components/PrintReport.jsx';
 
 const SLOTS_2H = ['01:00','03:00','05:00','07:00','09:00','11:00','13:00','15:00','17:00','19:00','21:00','23:00'];
@@ -631,17 +632,14 @@ export default function Record() {
   const recorderName = isBypass ? (pickValid ? recorderPick : '') : (me?.name ?? '');
   const needRecorder = isBypass && !recorderName;
 
-  // ระบบกลับมา stage 1 ระหว่างใช้ bypass → บังคับ login ใหม่ (ชื่อผู้ login จะแทน dropdown)
-  const navigate = useNavigate();
-  const forcedLogoutRef = useRef(false);
-  useEffect(() => {
-    if (stage !== 1 || !bypassRole || forcedLogoutRef.current) return;
-    forcedLogoutRef.current = true;
+  // ระบบกลับมา stage 1 ระหว่างใช้ bypass → บังคับ login ใหม่ด้วย popup กลางจอ (ชื่อผู้ login จะแทน dropdown)
+  // ไม่เปลี่ยนหน้า → ค่าที่กรอกค้างไว้ไม่หาย; ถ้าระบบกลับไปออฟไลน์ระหว่างนั้น popup หายเอง
+  const needRelogin = stage === 1 && !!bypassRole;
+  function handleRelogin() {
     try { sessionStorage.removeItem('record.recorderPick'); } catch {}
-    post('/api/auth/logout')
-      .catch(() => {})
-      .finally(() => { qc.clear(); navigate('/login', { replace: true }); });
-  }, [stage, bypassRole]); // eslint-disable-line
+    setRecorderPick('');
+    qc.invalidateQueries({ queryKey: ['me'] });
+  }
 
   const mutation = useMutation({
     mutationFn: async (keysToSubmit) => {
@@ -717,6 +715,7 @@ export default function Record() {
 
   return (
     <div className="w-full space-y-4">
+      {needRelogin && <ReloginModal offlineRecorder={recorderName || null} onSuccess={handleRelogin} />}
       {/* Retroactive confirm modal */}
       {excelFail && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 px-4">

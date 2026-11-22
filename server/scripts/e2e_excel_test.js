@@ -22,6 +22,10 @@ const PUSH_FILE = path.join(PUSH, '01DailyLab_Jan42.xlsx');
 const b64 = o => Buffer.from(JSON.stringify(o)).toString('base64url');
 const TOKEN = `${b64({ alg: 'HS256' })}.${b64({ sub: 'e2e', role: 'scientist', bypass: true, exp: 4102444800 })}.bypass`;
 const HEADERS = { Cookie: `aquadat_token=${TOKEN}`, 'Content-Type': 'application/json' };
+// token "login จริง" (ไม่ลงท้าย .bypass) — server ไม่ verify ลายเซ็น; AquaDAT ชี้ที่อยู่ว่าง → แค่เข้าคิว
+const LOGIN_TOKEN = `${b64({ alg: 'HS256' })}.${b64({ sub: 'e2e-login', exp: 4102444800 })}.e2esig`;
+const LOGIN_HEADERS = { Cookie: `aquadat_token=${LOGIN_TOKEN}`, 'Content-Type': 'application/json' };
+let RECORDER = null;   // กรณีที่ 4: bypass ต้องส่งผู้บันทึกจาก whitelist กลุ่ม 1 — ตั้งค่าหลัง server ขึ้น
 
 const results = [];
 function check(name, ok, detail = '') {
@@ -29,8 +33,8 @@ function check(name, ok, detail = '') {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  — ' + detail : ''}`);
 }
 
-async function api(method, url, body) {
-  const res = await fetch(BASE + url, { method, headers: HEADERS, body: body ? JSON.stringify(body) : undefined });
+async function api(method, url, body, headers = HEADERS) {
+  const res = await fetch(BASE + url, { method, headers, body: body ? JSON.stringify(body) : undefined });
   const type = res.headers.get('content-type') || '';
   const data = type.includes('json') ? await res.json() : Buffer.from(await res.arrayBuffer());
   return { status: res.status, type, data };
@@ -101,6 +105,10 @@ async function main() {
   if (!log.includes('running on')) throw new Error('server did not start:\n' + log);
 
   try {
+    const recorders = (await api('GET', '/api/write/recorders')).data;
+    if (!Array.isArray(recorders) || recorders.length < 2) throw new Error('ต้องมี whitelist กลุ่ม 1 อย่างน้อย 2 คนใน DB สำเนา');
+    RECORDER = recorders[0].name;
+
     // ── 1. บันทึกทุกพารามิเตอร์ใน excel_cell_map (ส่งทีละรอบเวลาเหมือนหน้าเว็บ) ──
     const cellMap = JSON.parse(fs.readFileSync(path.join(SERVER, 'config', 'excel_cell_map.json'), 'utf8'));
     const freqOf = {};
@@ -130,7 +138,7 @@ async function main() {
     let excelWarn = [];
     let modes = new Set();
     for (const slot of slots) {
-      const r = await api('POST', '/api/write/nodes', { records: bySlot[slot], plant_id: 2, recorder_name: null });
+      const r = await api('POST', '/api/write/nodes', { records: bySlot[slot], plant_id: 2, recorder_name: RECORDER });
       if (r.data.warnings?.excel) excelWarn.push(`${slot}: ${r.data.warnings.excel.slice(0, 200)}`);
       for (const d of r.data.excelResult?.details || []) modes.add(d.mode);
     }
@@ -167,10 +175,10 @@ async function main() {
     const [k2, s2] = ['RW.turb', '03:00'];
     const addr2 = cellMap[k2][s2];
     const release = await holdLock(PUSH_FILE);
-    let r = await api('POST', '/api/write/nodes', { records: [{ param_key: k2, trans_dtm: TEST_DATE, trans_time: s2, trans_value: '111' }], plant_id: 2 });
+    let r = await api('POST', '/api/write/nodes', { records: [{ param_key: k2, trans_dtm: TEST_DATE, trans_time: s2, trans_value: '111' }], plant_id: 2, recorder_name: RECORDER });
     check('2a ไฟล์ถูกล็อก → response มี warnings.excel (ไม่ตอบว่าเขียนแล้ว)',
       !!r.data.warnings?.excel && /ถูกเปิดค้าง/.test(r.data.warnings.excel), (r.data.warnings?.excel || 'null').slice(0, 120));
-    r = await api('POST', '/api/write/nodes', { records: [{ param_key: k2, trans_dtm: TEST_DATE, trans_time: s2, trans_value: '222' }], plant_id: 2 });
+    r = await api('POST', '/api/write/nodes', { records: [{ param_key: k2, trans_dtm: TEST_DATE, trans_time: s2, trans_value: '222' }], plant_id: 2, recorder_name: RECORDER });
     let q = await api('GET', '/api/write/queue');
     check('2b เข้า excel_queue (2 รายการ)', q.data.excel_count === 2, `excel_count=${q.data.excel_count}`);
     r = await api('POST', '/api/write/queue/retry-excel');
@@ -209,7 +217,7 @@ async function main() {
 
     // 5. ยังไม่มีไฟล์ปลายทาง (เดือนอื่น) → ไม่สร้างเอง, เข้าคิวรอ
     const MISSING = path.join(PUSH, '03DailyLab_Mar42.xlsx');
-    r = await api('POST', '/api/write/nodes', { records: [{ param_key: k2, trans_dtm: '2099-03-01', trans_time: s2, trans_value: '5' }], plant_id: 2 });
+    r = await api('POST', '/api/write/nodes', { records: [{ param_key: k2, trans_dtm: '2099-03-01', trans_time: s2, trans_value: '5' }], plant_id: 2, recorder_name: RECORDER });
     check('5a ไม่มีไฟล์ปลายทาง → warnings.excel "ยังไม่มีไฟล์ปลายทาง" และไม่สร้างไฟล์',
       /ยังไม่มีไฟล์ปลายทาง/.test(r.data.warnings?.excel || '') && !fs.existsSync(MISSING), (r.data.warnings?.excel || 'null').slice(0, 140));
     q = await api('GET', '/api/write/queue');
@@ -262,6 +270,43 @@ print(json.dumps({
 
     r = await api('GET', `/api/algae/export.xlsx?from=2098-01-01&to=2098-01-07`);
     check('3f สาหร่าย: ช่วงที่ไม่มีข้อมูล → 404', r.status === 404, String(r.status));
+
+    // ── 6. กรณีที่ 4: ผู้บันทึกรายผลัดตอนออฟไลน์ (bypass) → DailyLab ──
+    // ผลัดคิดจากนาฬิกา server ตอนกดบันทึก → ทุก POST ในส่วนนี้ตกผลัดเดียวกัน
+    const D6 = '2099-01-16', D7 = '2099-01-17';
+    const h = new Date().getHours();
+    const SHIFT = h < 8 ? '00-08' : h < 16 ? '08-16' : '16-24';
+    const ROW = { '00-08': 77, '08-16': 78, '16-24': 79 }[SHIFT];
+    const A = recorders[0].name, B = recorders[1].name;
+    const rec6 = (date, v) => [{ param_key: k2, trans_dtm: date, trans_time: s2, trans_value: v }];
+    const who = date => dbRows('SELECT recorder_name, source FROM slot_recorders WHERE trans_dtm = ? AND shift_range = ?', [date, SHIFT])[0] || null;
+
+    r = await api('POST', '/api/write/nodes', { records: rec6(D6, '61'), plant_id: 2 });
+    const wrote = dbRows('SELECT COUNT(*) FROM node_records WHERE trans_dtm = ?', [D6])[0][0];
+    check('6a bypass ไม่เลือกผู้บันทึก → 400 และไม่บันทึกค่าใดเลย', r.status === 400 && wrote === 0, `status=${r.status} node_records=${wrote}`);
+    r = await api('POST', '/api/write/nodes', { records: rec6(D6, '61'), plant_id: 2, recorder_name: 'ไม่มีชื่อนี้ในกลุ่ม 1' });
+    check('6b bypass ชื่อไม่อยู่ใน whitelist กลุ่ม 1 → 400', r.status === 400, `status=${r.status}`);
+
+    await api('POST', '/api/write/nodes', { records: rec6(D6, '62'), plant_id: 2, recorder_name: A });
+    check(`6c bypass เลือก A → ผลัด ${SHIFT} = A (bypass)`, JSON.stringify(who(D6)) === JSON.stringify([A, 'bypass']), JSON.stringify(who(D6)));
+    r = await api('POST', '/api/write/nodes', { records: rec6(D6, '63'), plant_id: 2, recorder_name: B }, LOGIN_HEADERS);
+    check('6d login จริง B ในผลัดเดียวกัน → ทับเป็น B (login)', r.status === 200 && JSON.stringify(who(D6)) === JSON.stringify([B, 'login']), JSON.stringify(who(D6)));
+    await api('POST', '/api/write/nodes', { records: rec6(D6, '64'), plant_id: 2, recorder_name: A });
+    check('6e กลับมา bypass เลือก A อีก → ยังเป็น B (login มาก่อน)', JSON.stringify(who(D6)) === JSON.stringify([B, 'login']), JSON.stringify(who(D6)));
+    await api('POST', '/api/write/nodes', { records: rec6(D7, '71'), plant_id: 2, recorder_name: A });
+
+    r = await api('GET', `/api/write/export.xlsx?from=${D6}&to=${D7}`);
+    const dl6 = path.join(TMP, 'dailylab_case4.xlsx');
+    fs.writeFileSync(dl6, r.data);
+    const first = py(`
+import sys, json
+sys.path.insert(0, sys.argv[1])
+import excel_writer as ew
+print(json.dumps([ew._first_name(n) for n in json.loads(sys.argv[2])], ensure_ascii=False))`, [SERVER, JSON.stringify([A, B])]);
+    const p6 = readCells(dl6, '16', [`P${ROW}`])[`P${ROW}`];
+    const p7 = readCells(dl6, '17', [`P${ROW}`])[`P${ROW}`];
+    check(`6f DailyLab ${D6} ช่องผู้บันทึก P${ROW} = ชื่อผู้ login (B)`, r.status === 200 && p6 === first[1], `got=${p6} exp=${first[1]}`);
+    check(`6g DailyLab ${D7} ทั้งผลัดเป็น bypass → P${ROW} = ชื่อที่เลือก (A)`, p7 === first[0], `got=${p7} exp=${first[0]}`);
   } finally {
     server.kill();
   }

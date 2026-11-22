@@ -85,7 +85,7 @@ async function start() {
     // only toLocale*() without a locale would follow the machine — never use it for stored/sent dates.
     const { locale, calendar } = Intl.DateTimeFormat().resolvedOptions();
     if (calendar !== 'gregory')
-      console.warn(`[CALENDAR] machine locale ${locale} uses calendar=${calendar} (พ.ศ.) — date strings must use toISOString()/nowTH(), not toLocale*() without a locale`);
+      console.log(`[CALENDAR] machine locale ${locale} uses calendar=${calendar} (พ.ศ.) — date strings must use toISOString()/nowTH(), not toLocale*() without a locale`);
     else
       console.log(`[CALENDAR] machine locale ${locale} calendar=gregory (ค.ศ.)`);
   });
