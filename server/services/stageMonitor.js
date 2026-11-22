@@ -1,10 +1,10 @@
 const http = require('http');
 
 const BELLBEAST_STAGE_URL = process.env.BELLBEAST_STAGE_URL || 'http://localhost:443/api/stage';
-const POLL_INTERVAL_MS = 15_000;
+const POLL_INTERVAL_MS = 30_000;  // match the aquadat.ping task cadence (30s)
 // Debounce: a new reading must repeat this many consecutive polls before it is
 // committed. Shields every stage consumer from a flapping Aquadat.ping (1,0,1,0…)
-// and from one-off BellBeast network blips. ~2 × 15s ≈ 30s to switch.
+// and from one-off BellBeast network blips. ~2 × 30s ≈ 60s to switch.
 const STABLE_POLLS = 2;
 
 // Committed state
