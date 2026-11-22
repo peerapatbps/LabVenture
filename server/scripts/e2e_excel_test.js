@@ -307,6 +307,33 @@ print(json.dumps([ew._first_name(n) for n in json.loads(sys.argv[2])], ensure_as
     const p7 = readCells(dl6, '17', [`P${ROW}`])[`P${ROW}`];
     check(`6f DailyLab ${D6} ช่องผู้บันทึก P${ROW} = ชื่อผู้ login (B)`, r.status === 200 && p6 === first[1], `got=${p6} exp=${first[1]}`);
     check(`6g DailyLab ${D7} ทั้งผลัดเป็น bypass → P${ROW} = ชื่อที่เลือก (A)`, p7 === first[0], `got=${p7} exp=${first[0]}`);
+
+    // ── 7. กรณีที่ 4: เก็บ token จริงตอนสลับ bypass → ปุ่ม "ใช้ต่อในนามคนเดิม" ──
+    // ไม่มี AquaDAT จริง → ทดสอบได้ถึงการเก็บ/ล้าง cookie และการกันไม่ให้ resume ตอนยังไม่ออนไลน์
+    const setCookies = res => (res.headers.getSetCookie?.() || []).map(c => c.split(';')[0]);
+    const cookieVal = (list, name) => (list.find(c => c.startsWith(name + '=')) || '').slice(name.length + 1);
+    const jar = { aquadat_token: LOGIN_TOKEN };   // ผู้ใช้ login จริงอยู่ แล้วระบบออฟไลน์
+    const jarHeader = () => ({ Cookie: Object.entries(jar).filter(([, v]) => v).map(([k, v]) => `${k}=${v}`).join('; '), 'Content-Type': 'application/json' });
+    const call = async (method, url, body) => {
+      const res = await fetch(BASE + url, { method, headers: jarHeader(), body: body ? JSON.stringify(body) : undefined });
+      for (const c of setCookies(res)) { const [k, v] = [c.slice(0, c.indexOf('=')), c.slice(c.indexOf('=') + 1)]; jar[k] = v; }
+      return { status: res.status, data: await res.json().catch(() => null) };
+    };
+    r = await call('POST', '/api/auth/bypass', { role: 'scientist' });
+    check('7a สลับเป็น bypass ขณะถือ token จริง → cookie หลักเป็น bypass และเก็บ token จริงใน aquadat_saved',
+      r.status === 200 && jar.aquadat_token.endsWith('.bypass') && !!jar.aquadat_saved, `token=${jar.aquadat_token.slice(-8)} saved=${!!jar.aquadat_saved}`);
+    const savedJson = JSON.parse(Buffer.from(decodeURIComponent(jar.aquadat_saved || ''), 'base64url').toString() || '{}');
+    check('7b token ที่เก็บไว้คือ token จริงเดิม', savedJson.token === LOGIN_TOKEN, String(savedJson.token).slice(0, 20));
+    r = await call('GET', '/api/auth/saved');
+    check('7c GET /saved → available=true และไม่ส่งตัว token ออกไป', r.data?.available === true && !JSON.stringify(r.data).includes(LOGIN_TOKEN), JSON.stringify(r.data));
+    r = await call('POST', '/api/auth/resume');
+    check('7d ยังออฟไลน์ → POST /resume ถูกปฏิเสธ (409) cookie หลักยังเป็น bypass', r.status === 409 && jar.aquadat_token.endsWith('.bypass'), `status=${r.status}`);
+    r = await call('POST', '/api/auth/bypass', { role: 'scientist' });
+    const stillSame = JSON.parse(Buffer.from(decodeURIComponent(jar.aquadat_saved || ''), 'base64url').toString() || '{}').token === LOGIN_TOKEN;
+    check('7e bypass ซ้ำขณะเป็น bypass อยู่แล้ว → ไม่ทับ token จริงที่เก็บไว้', stillSame, '');
+    await call('POST', '/api/auth/logout');
+    r = await call('GET', '/api/auth/saved');
+    check('7f logout → ล้าง token ที่เก็บไว้ (คนถัดไปไม่เห็นปุ่มของคนก่อน)', r.data?.available === false, JSON.stringify(r.data));
   } finally {
     server.kill();
   }

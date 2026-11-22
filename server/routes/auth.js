@@ -7,6 +7,47 @@ const { rememberToken } = require('../services/queueWorker');
 const { isSuperadminIdentity, SUPERADMIN_NAME } = require('../services/actor');
 const GROUP_ROLE_MAP = { '1': 'scientist', '2': 'operator', '3a': 'executive_3a', '3b': 'executive_3b' };
 
+// ── กรณีที่ 4: เก็บ token จริงไว้ตอนสลับเป็น bypass เพื่อ "ใช้ต่อในนามคนเดิม" เมื่อกลับ stage 1 ──
+// cookie หลัก aquadat_token เก็บได้ทีละอย่าง (จริง | bypass) → ก่อนทับด้วย bypass ย้าย token จริงไป aquadat_saved (httpOnly)
+const SAVED_COOKIE = 'aquadat_saved';
+const COOKIE_OPTS = { httpOnly: true, sameSite: 'lax' };
+const profileNameByToken = new Map();   // token จริง → ชื่อจาก AquaDAT (เติมตอน /me) ใช้แสดงชื่อ/เลือก dropdown ตอนออฟไลน์
+
+function rememberProfileName(token, name) {
+  if (!token || !name) return;
+  if (profileNameByToken.size > 200) profileNameByToken.clear();
+  profileNameByToken.set(token, name);
+}
+
+function tokenExp(token) {
+  try {
+    const p = JSON.parse(Buffer.from(String(token).split('.')[1], 'base64url').toString());
+    return typeof p.exp === 'number' ? p.exp : null;
+  } catch { return null; }
+}
+
+function isRealToken(token) {
+  return !!token && !String(token).endsWith('.bypass');
+}
+
+function stashRealToken(req, res) {
+  const token = req.cookies?.aquadat_token;
+  if (!isRealToken(token)) return;
+  const now = Date.now() / 1000;
+  const exp = tokenExp(token) ?? now + 86400;   // ไม่มี exp → อายุเท่ากับที่ /login ตั้งให้ (24 ชม.); /resume ตรวจกับ AquaDAT อีกชั้น
+  if (exp <= now) return;
+  const value = Buffer.from(JSON.stringify({ token, exp, name: profileNameByToken.get(token) || null })).toString('base64url');
+  res.cookie(SAVED_COOKIE, value, { ...COOKIE_OPTS, maxAge: (exp - now) * 1000 });
+}
+
+function readSaved(req) {
+  try {
+    const s = JSON.parse(Buffer.from(req.cookies?.[SAVED_COOKIE] || '', 'base64url').toString());
+    if (!isRealToken(s.token) || !s.exp || s.exp <= Date.now() / 1000) return null;
+    return s;
+  } catch { return null; }
+}
+
 // Shared helper: issue a bypass JWT and set cookie
 function issueBypass(res, role) {
   const iat = Math.floor(Date.now() / 1000);
@@ -29,6 +70,7 @@ router.post('/login', async (req, res) => {
     // Determine role from query param or default; operator_bypass for multi-user station
     const role = req.body.role === 'scientist' ? 'scientist_bypass' : 'operator_bypass';
     console.log(`[login] stage=${stage} → auto bypass (${role})`);
+    stashRealToken(req, res);
     const data = issueBypass(res, role);
     return res.json(data);
   }
@@ -59,6 +101,7 @@ router.post('/login', async (req, res) => {
       sameSite: 'lax',
       maxAge: (expTime - Date.now() / 1000) * 1000,
     });
+    res.clearCookie(SAVED_COOKIE);   // login ใหม่ = ตัวตนใหม่ → ทิ้ง token ที่เก็บไว้ของคนก่อน
 
     res.json({
       ok: true,
@@ -86,6 +129,7 @@ router.post('/bypass', (req, res) => {
   const payload = Buffer.from(JSON.stringify({ sub: `dev-${role}`, role, bypass: true, iat, exp })).toString('base64url');
   const fakeToken = `${header}.${payload}.bypass`;
 
+  stashRealToken(req, res);
   res.cookie('aquadat_token', fakeToken, {
     httpOnly: true,
     sameSite: 'lax',
@@ -96,7 +140,34 @@ router.post('/bypass', (req, res) => {
 
 router.post('/logout', (req, res) => {
   res.clearCookie('aquadat_token');
+  res.clearCookie(SAVED_COOKIE);   // ไม่ให้คนถัดไปเห็นปุ่ม "ใช้ต่อในนาม…" ของคนก่อน
   res.json({ ok: true });
+});
+
+// GET /api/auth/saved — มี token จริงที่เก็บไว้ไหม (ไม่ส่งตัว token ออกไป) — ใช้แสดงปุ่มใน popup + เลือก dropdown ตอนออฟไลน์
+router.get('/saved', (req, res) => {
+  const s = readSaved(req);
+  res.json(s ? { available: true, name: s.name || null, exp: s.exp } : { available: false });
+});
+
+// POST /api/auth/resume — "ใช้ต่อในนามคนเดิม": ตรวจ token ที่เก็บไว้กับ AquaDAT แล้วคืนเป็น cookie หลัก
+router.post('/resume', async (req, res) => {
+  if (getStage() !== 1) return res.status(409).json({ error: 'AquaDAT ยังไม่ออนไลน์' });
+  const s = readSaved(req);
+  if (!s) {
+    res.clearCookie(SAVED_COOKIE);
+    return res.status(404).json({ error: 'ไม่มีการเข้าสู่ระบบเดิม หรือหมดอายุแล้ว — กรุณาเข้าสู่ระบบ' });
+  }
+  const profile = await fetchUserProfile(s.token);
+  if (!profile?.name) {
+    res.clearCookie(SAVED_COOKIE);
+    return res.status(401).json({ error: 'การเข้าสู่ระบบเดิมใช้ไม่ได้แล้ว — กรุณาเข้าสู่ระบบใหม่' });
+  }
+  rememberToken(s.token);
+  rememberProfileName(s.token, profile.name);
+  res.cookie('aquadat_token', s.token, { ...COOKIE_OPTS, maxAge: (s.exp - Date.now() / 1000) * 1000 });
+  res.clearCookie(SAVED_COOKIE);
+  res.json({ ok: true, name: profile.name });
 });
 
 // Return token expiry info + user profile for header display
@@ -139,6 +210,7 @@ router.get('/me', async (req, res) => {
 
     // Try to fetch name/position/avatar from AquaDAT get_user_info (best-effort)
     const profile = await fetchUserProfile(token);
+    rememberProfileName(token, profile?.name);
 
     // Derive page-access role from whitelist group
     let role = null, isAdmin = false;

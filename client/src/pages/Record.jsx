@@ -627,6 +627,23 @@ export default function Record() {
     setRecorderPick(name);
     try { sessionStorage.setItem('record.recorderPick', name); } catch {}
   }
+  // ออฟไลน์รอบถัดไปหลังเคย login จริง → เลือกชื่อคนที่ login ไว้ให้ก่อน (เปลี่ยนได้) — ทำครั้งเดียวต่อช่วงออฟไลน์
+  // gcTime 0 + รอ isFetching จบ: กันอ่านผลเก่าที่ cache ไว้จากช่วงออฟไลน์ก่อน (ตอนนั้นยังไม่มีคน login) แล้วตัดสินผิด
+  const { data: savedLogin, isFetching: savedFetching } = useQuery({
+    queryKey: ['auth-saved', isBypass],
+    queryFn: () => get('/api/auth/saved'),
+    enabled: isBypass,
+    gcTime: 0,
+  });
+  const preselectDoneRef = useRef(false);
+  useEffect(() => {
+    if (!isBypass) { preselectDoneRef.current = false; return; }
+    if (preselectDoneRef.current || !savedLogin || savedFetching || recorderList.length === 0) return;
+    preselectDoneRef.current = true;
+    const name = savedLogin.available ? savedLogin.name : null;
+    if (!recorderPick && name && recorderList.some(p => p.name === name)) pickRecorder(name);
+  }, [isBypass, savedLogin, savedFetching, recorderList]); // eslint-disable-line
+
   // ชื่อที่เลือกไว้ต้องยังอยู่ใน whitelist (กันค่าค้างจาก session ก่อน)
   const pickValid = recorderList.some(p => p.name === recorderPick);
   const recorderName = isBypass ? (pickValid ? recorderPick : '') : (me?.name ?? '');
@@ -639,6 +656,7 @@ export default function Record() {
     try { sessionStorage.removeItem('record.recorderPick'); } catch {}
     setRecorderPick('');
     qc.invalidateQueries({ queryKey: ['me'] });
+    qc.invalidateQueries({ queryKey: ['auth-saved'] });
   }
 
   const mutation = useMutation({
