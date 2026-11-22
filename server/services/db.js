@@ -223,6 +223,16 @@ function initDb() {
       UNIQUE(trans_dtm, shift_range)
     )
   `);
+  // Migration (กรณีที่ 4): source = 'login' (ชื่อจากการ login จริง) | 'bypass' (เลือกจาก dropdown ตอนออฟไลน์)
+  // login มาก่อนเสมอ — แถว bypass ถูกทับได้ แต่แถว login ไม่ถูกทับด้วย bypass
+  const srCols = db.all('PRAGMA table_info(slot_recorders)').map(c => c.name);
+  if (!srCols.includes('source')) {
+    db.run('ALTER TABLE slot_recorders ADD COLUMN source TEXT');
+    db.run(`UPDATE slot_recorders SET source = CASE
+              WHEN recorder_name LIKE '%(Offline)' OR recorder_name LIKE '%(Dev)' OR recorder_name LIKE 'Dev [%' THEN 'bypass'
+              ELSE 'login' END
+            WHERE source IS NULL`);
+  }
 
   // AquaDAT write failure queue — insert on fail, update status in-place, never delete
   db.run(`

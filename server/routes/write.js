@@ -488,6 +488,26 @@ router.post('/', requireAuth, async (req, res) => {
   }
 });
 
+// bypass token = login ตอนออฟไลน์ (stage 0) — ไม่มีตัวตนจริง ต้องให้ผู้ใช้เลือกชื่อผู้บันทึกเอง (กรณีที่ 4)
+function isBypassToken(token) {
+  return String(token || '').endsWith('.bypass');
+}
+
+// รายชื่อนักวิทยาศาสตร์ (CAR whitelist กลุ่ม 1) สำหรับ dropdown ผู้บันทึกตอนออฟไลน์
+function scientistRecorders(db) {
+  return db.all(
+    `SELECT name, shift, position_label FROM car_whitelist WHERE group_code = '1' ORDER BY name`);
+}
+
+// GET /api/write/recorders — dropdown ผู้บันทึก (กลุ่ม 1)
+router.get('/recorders', requireAuth, (req, res) => {
+  try {
+    res.json(scientistRecorders(getDb()));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 function serverTimeShiftRange() {
   const h = new Date().getHours();  // local server time
   if (h >= 0  && h < 8)  return '00-08';
@@ -506,6 +526,12 @@ router.post('/nodes', requireAuth, async (req, res) => {
 
   const paramMap = getParamMap();
   const db = getDb();
+
+  // กรณีที่ 4: ออฟไลน์ (bypass) ต้องเลือกผู้บันทึกจาก whitelist กลุ่ม 1 — ไม่งั้นไม่ให้บันทึก
+  const bypass = isBypassToken(token);
+  if (bypass && !scientistRecorders(db).some(p => p.name === recorder_name)) {
+    return res.status(400).json({ error: 'โหมดออฟไลน์: กรุณาเลือกผู้บันทึก (Whitelist กลุ่ม 1) ก่อนบันทึก' });
+  }
   const derivedRecords = buildDerivedJarTestRecords(records);
   const mergedMap = new Map();
   for (const r of records) {
@@ -576,16 +602,23 @@ router.post('/nodes', requireAuth, async (req, res) => {
   }
 
   // Save recorder per shift (shift determined by server clock at time of submission)
+  // กรณีที่ 4 — ลำดับความสำคัญในผลัด 8 ชม.: ชื่อจาก login จริงมาก่อนเสมอ (ทับแถว bypass ได้)
+  // ส่วนชื่อจาก dropdown (bypass) ลงได้เฉพาะเมื่อผลัดนั้นยังไม่มีชื่อจาก login → ถ้าทั้งผลัดเป็น bypass ก็ใช้ชื่อที่เลือก
   if (recorder_name) {
     const shift = serverTimeShiftRange();
     const wlEntry = db.get('SELECT position_label FROM car_whitelist WHERE name = ? LIMIT 1', [recorder_name]);
     const posLabel = wlEntry?.position_label || null;
     const transDate = finalRecords[0]?.trans_dtm;
+    const source = bypass ? 'bypass' : 'login';
     if (transDate) {
       db.run(
-        `INSERT OR REPLACE INTO slot_recorders (trans_dtm, shift_range, recorder_name, position_label, recorded_at)
-         VALUES (?, ?, ?, ?, ?)`,
-        [transDate, shift, recorder_name, posLabel, now]
+        `INSERT INTO slot_recorders (trans_dtm, shift_range, recorder_name, position_label, recorded_at, source)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(trans_dtm, shift_range) DO UPDATE SET
+           recorder_name = excluded.recorder_name, position_label = excluded.position_label,
+           recorded_at = excluded.recorded_at, source = excluded.source
+         WHERE excluded.source = 'login' OR slot_recorders.source IS NOT 'login'`,
+        [transDate, shift, recorder_name, posLabel, now, source]
       );
       persist();
     }
