@@ -4,6 +4,13 @@ require('dotenv').config();
 const REST_BASE = process.env.AQUADAT_REST_BASE || 'http://aquadat.mwa.co.th:12007';
 const GRAPHQL_URL = process.env.AQUADAT_GRAPHQL_URL || 'https://aquadat.mwa.co.th/graphql';
 
+// ── สลับเวอร์ชัน AquaDAT ──────────────────────────────────────────────────────
+// AQUADAT_API=v2 → login/write/remark วิ่งผ่าน aquadat2 (REST/JWT) ใน services/aquadat2.js
+// ค่าปริยาย v1 (ของเดิม) เพื่อไม่ให้กระทบระบบที่ใช้งานอยู่ — การอ่าน REST ของ v2 ยังไม่พร้อม (รอ doc Fab)
+// call site ทุกที่ require('./aquadat') เหมือนเดิม ไม่ต้องแก้: dispatcher ตรงนี้เลือก v1/v2 ให้เอง
+const USE_V2 = process.env.AQUADAT_API === 'v2';
+const v2 = USE_V2 ? require('./aquadat2') : null;
+
 // Runtime test flag — toggled via /api/test/force-fail; never persisted
 let _forceFail = false;
 function setForceFail(v) { _forceFail = !!v; }
@@ -11,6 +18,7 @@ function getForceFail() { return _forceFail; }
 
 // REST login → returns token string
 async function restLogin(username, password) {
+  if (USE_V2) return v2.login(username, password);   // v2: plain Login (non-AD) ต่อผู้ใช้
   const url = `${REST_BASE}/api/aquaDATService/Enroll`;
   const res = await fetch(url, {
     method: 'POST',
@@ -28,6 +36,7 @@ async function restLogin(username, password) {
 // GraphQL login → returns token string (for write/remarks)
 // SOP ภาคผนวก 3.1: inline logIn mutation, token returned as data.logIn directly
 async function graphqlLogin(username, password) {
+  if (USE_V2) return v2.login(username, password);   // v2: ไม่มี GraphQL login → ใช้ plain Login เดียวกัน
   const payload = {
     operationName: null,
     variables: {},
@@ -48,6 +57,7 @@ async function graphqlLogin(username, password) {
 
 // Read production data via REST (Intranet only)
 async function readData({ token, plant_id, stationtype_code, begin_dt, end_dt, format = 'json' }) {
+  if (USE_V2) return v2.readData({ token, plant_id, stationtype_code, begin_dt, end_dt, format });  // throws: REST read ยังไม่พร้อม
   const params = new URLSearchParams({ token, plant_id, stationtype_code, begin_dt, end_dt, format });
   const url = `${REST_BASE}/api/aquaDATService/Data?${params}`;
   const res = await fetch(url, { method: 'GET' });
@@ -60,6 +70,7 @@ async function readData({ token, plant_id, stationtype_code, begin_dt, end_dt, f
 // SOP ภาคผนวก 3.2: update_transaction_datavalues with inline input_data array
 async function writeData(token, records) {
   if (_forceFail) throw new Error('[TEST] AquaDAT force-fail enabled');
+  if (USE_V2) return v2.writeData(token, records);   // v2: REST PTransJsonUpdate
   const inputItems = records.map(r => {
     const date       = r.trans_dtm   || r.date  || '';
     const time       = r.trans_time  || r.time  || '';
@@ -94,6 +105,7 @@ async function writeData(token, records) {
 // Read remarks via GraphQL
 // SOP ภาคผนวก 4: get_transaction_remark inline, dates in YYYYMMDD format
 async function readRemarks(token, { plant_id, station_id = 0, begin_dt, end_dt, load_file_data = true }) {
+  if (USE_V2) return v2.readRemarks(token, { plant_id, station_id, begin_dt, end_dt });  // v2: PREM0101TransRemarkList (ไม่มี file_data)
   const fileSelection = load_file_data
     ? `file_datas { file_name file_type file_data }`
     : '';
@@ -139,6 +151,7 @@ async function readRemarks(token, { plant_id, station_id = 0, begin_dt, end_dt, 
 
 // Fetch current user profile from AquaDAT GraphQL (get_user_info)
 async function fetchUserProfile(token) {
+  if (USE_V2) return v2.fetchUserProfile(token);   // v2: อ่านจาก cache ที่เก็บตอน login
   const query = `query {
     get_user_info {
       user_id
@@ -178,6 +191,7 @@ async function fetchUserProfile(token) {
 
 // Write a remark to AquaDAT via GraphQL mutation
 async function writeRemark(token, { plant_id = 2, station_id = 20, trans_remark_date, trans_type = '', description }) {
+  if (USE_V2) return v2.writeRemark(token, { plant_id, station_id, trans_remark_date, trans_type, description });  // throws: endpoint ยังไม่ถอด
   const payload = {
     variables: {},
     query: `mutation { update_transaction_remark(
