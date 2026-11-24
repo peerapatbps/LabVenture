@@ -82,6 +82,39 @@ function sumStrict(...vals) {
 }
 
 // Read a single value: historyMap first (AquaDAT), then node_records (SQLite)
+// ── debug: บันทึกการหาค่าไม่เจอ (ชื่อพารามิเตอร์ / สถานี / เวลา / slot ที่มีจริง) ─────────────
+// เปิดผ่าน computeDailyReportWithMisses() หรือ env DAILYREPORT_DEBUG=1 (พิมพ์ลง console)
+let _missLog = null;
+let _paramNames = null;
+function paramName(id) {
+  if (!_paramNames) {
+    _paramNames = {};
+    const walk = o => {
+      if (Array.isArray(o)) return o.forEach(walk);
+      if (!o || typeof o !== 'object') return;
+      if (o.configparam_id != null && (o.param_name || o.equipment_name) && !_paramNames[o.configparam_id])
+        _paramNames[o.configparam_id] = [o.equipment_name, o.param_name].filter(Boolean).join(' / ') + (o.unit ? ` (${o.unit})` : '');
+      Object.values(o).forEach(walk);
+    };
+    try { walk(JSON.parse(require('fs').readFileSync(require('path').join(__dirname, '..', 'config', 'operator_nodes.json'), 'utf8'))); } catch {}
+  }
+  return _paramNames[Number(id)] || null;
+}
+function recordMiss(fn, configparam_id, stationId, date, time, historyMap) {
+  if (!_missLog) return;
+  const slots = historyMap?.[stationId]?.[String(configparam_id)];
+  const key = `${fn}|${stationId}|${configparam_id}|${date}|${time}`;
+  if (_missLog.has(key)) return;
+  _missLog.set(key, {
+    fn, configparam_id: Number(configparam_id), station: stationId, name: paramName(configparam_id),
+    date, time,
+    // reason: ไม่มี cfg นี้ใน historyMap เลย / มี cfg แต่ไม่มี slot ที่ขอ / มี slot แต่ค่าไม่ใช่ตัวเลข
+    reason: !historyMap ? 'no_historyMap' : !slots ? 'cfg_not_in_data' : !(time in slots) ? 'slot_missing' : 'not_numeric',
+    available_slots: slots ? Object.keys(slots).sort() : [],
+    value_at_slot: slots && time in slots ? slots[time] : undefined,
+  });
+}
+
 function getValueAt(configparam_id, stationId, date, time, historyMap) {
   if (isFutureSlot(date, time)) return null;
   // Try historyMap (pre-fetched from AquaDAT)
@@ -102,9 +135,10 @@ function getValueAt(configparam_id, stationId, date, time, historyMap) {
      LIMIT 1`,
     [param_key, date, time]
   );
-  if (!row) return null;
+  if (!row) { recordMiss('V', configparam_id, stationId, date, time, historyMap); return null; }
   const v = parseFloat(row.trans_value);
-  return isNaN(v) ? null : v;
+  if (isNaN(v)) { recordMiss('V', configparam_id, stationId, date, time, historyMap); return null; }
+  return v;
 }
 
 // delta = value@"00:00" of (date+1) minus value@"00:00" of date
@@ -170,7 +204,7 @@ function getMinMax(configparam_id, stationId, date, historyMap) {
     if (rows?.length) vals = rows.map(r => parseFloat(r.trans_value)).filter(v => !isNaN(v));
   }
 
-  if (!vals.length) return { min: null, max: null };
+  if (!vals.length) { recordMiss('MM', configparam_id, stationId, date, '01:00-24:00', historyMap); return { min: null, max: null }; }
   return { min: Math.min(...vals), max: Math.max(...vals) };
 }
 
@@ -267,7 +301,12 @@ function computeDailyReport(date, settings, historyMap) {
   } = settings || {};
 
   const V  = (id, sid, t)    => getValueAt(id, sid, date,    t, h);
-  const Vn = (id, sid, t)    => getValueAt(id, sid, addDays(date, 1), t, h);
+  // ค่า ณ วันถัดไป — "00:00 ของวัน+1" คือเวลาเดียวกับ "24:00 ของวันนี้"
+  // historyMap ไม่มีมิติวันที่: slot '00:00' ใน h = 24:00 ของ "เมื่อวาน" → ถ้าอ่าน h ด้วยวัน+1 จะได้ค่าช้าไป 1 วัน
+  // จึงอ่าน 24:00 ของวันนี้ก่อน แล้วค่อย fallback node_records ของวัน+1 (ไม่ส่ง h) — แบบเดียวกับ getDelta
+  const Vn = (id, sid, t)    => t === '00:00'
+    ? (V(id, sid, '24:00') ?? getValueAt(id, sid, addDays(date, 1), '00:00', null))
+    : getValueAt(id, sid, addDays(date, 1), t, null);
   const MM = (id, sid)       => getMinMax(id, sid, date, h);
 
   // Chlorine tank consumed (kg): handles normal drain & tank-swap in same day
@@ -675,9 +714,9 @@ const DR_CONFIGIDS = {
   RWS1:  [1, 2, 4, 7, 9, 33, 35],
   RWS2:  [39, 40, 41, 42, 43, 44, 75, 77],
   CHEM1: [88, 89, 91, 92, 93, 96, 127, 128, 129, 131, 133, 135,
-          8037, 8402, 8404, 8405, 8407, 8423, 4333, 4334],
+          8037, 8402, 8404, 8405, 8407, 8423, 4333, 4334, 6972],   // 6972 ถังคลอรีนคงคลัง (card13)
   CHEM2: [150, 151, 153, 154, 155, 158, 190, 191, 192, 194, 196, 198,
-          8036, 8416, 8418, 8419, 8421, 8424, 4339, 4340],
+          8036, 8416, 8418, 8419, 8421, 8424, 4339, 4340, 6973],   // 6973 ถังคลอรีนคงคลัง (card13)
   TPS:   [759, 809, 6534, 6775, 6776, 9277, 9278],
   DPS:   [873, 875, 876, 878, 883, 885],
   FWS1:  [
@@ -767,4 +806,14 @@ function dailyLabDosageFromMh(mhCells) {
   return cells;
 }
 
-module.exports = { computeDailyReport, DR_CONFIGIDS, dailyLabDosageCells, dailyLabDosageFromMh };
+// คำนวณรายงาน + คืนรายการค่าที่หาไม่เจอ (สำหรับ debug) — ไม่เปลี่ยนผลการคำนวณ
+function computeDailyReportWithMisses(date, settings, historyMap) {
+  _missLog = new Map();
+  try {
+    const report = computeDailyReport(date, settings, historyMap);
+    const misses = [..._missLog.values()];
+    return { report, misses };
+  } finally { _missLog = null; }
+}
+
+module.exports = { computeDailyReport, computeDailyReportWithMisses, DR_CONFIGIDS, dailyLabDosageCells, dailyLabDosageFromMh };

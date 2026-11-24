@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { restLogin, graphqlLogin, fetchUserProfile } = require('../services/aquadat');
+const { USE_V2, restLogin, graphqlLogin, fetchUserProfile } = require('../services/aquadat');
 const { getDb } = require('../services/db');
 const { getStage, getLoginStage } = require('../services/stageMonitor');
 const { rememberToken } = require('../services/queueWorker');
@@ -36,11 +36,16 @@ router.post('/login', async (req, res) => {
   try {
     // Try REST login first (for data reading token)
     let token, exp;
-    try {
+    if (USE_V2) {
+      // AquaDAT 2.0 ผูก AD: login ครั้งเดียว ห้าม fallback ยิงซ้ำ (login ผิดนับรวม AD lockout)
       token = await restLogin(username, password);
-    } catch {
-      // Fallback to GraphQL login
-      token = await graphqlLogin(username, password);
+    } else {
+      try {
+        token = await restLogin(username, password);
+      } catch {
+        // Fallback to GraphQL login
+        token = await graphqlLogin(username, password);
+      }
     }
 
     // Decode JWT exp without a library

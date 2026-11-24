@@ -1,43 +1,44 @@
-# LabVenture — patch เขียนลง aquadat2 (branch `Ruby`)
+# LabVenture — patch AquaDAT 2.0 (branch `Ruby`)
 
-วันที่ 2026-11-23 · แตกจาก `master` · อ้างอิง handoff ฝั่ง Uroboros:
-`C:\Users\peera\OneDrive\Desktop\Uroboros\Uroboros\Uroboros\handoff\Aquadat2` (step1–5)
+อัปเดต 2026-11-24 · อ้างอิง **`Uroboros\handoff\Aquadat2\SOP_Aquadat2_Read_Write_Remark.docx`** (24 พ.ย. 2569)
+gate ด้วย env `AQUADAT_API` — ค่าปริยาย `v1` (ของเดิม ไม่กระทบ). `AQUADAT_API=v2` → ใช้ AquaDAT 2.0 ทั้ง login/อ่าน/เขียน/หมายเหตุ
 
-## สิ่งที่ทำ
-พอร์ต "ฝั่งเขียน" ของ LabVenture ให้รองรับ aquadat2 (REST/JWT) โดย **gate ด้วย env `AQUADAT_API`**
-ค่าปริยาย `v1` (ของเดิม ไม่กระทบระบบที่ใช้งานอยู่). ตั้ง `AQUADAT_API=v2` เพื่อสลับไป aquadat2.
+## สถานะเทียบ SOP
+| งาน | endpoint | ก่อน (6e137b9) | ตอนนี้ |
+|---|---|---|---|
+| Login | ADFS 6 ขั้น → `/api/Authen/Saml/loginbypass` | plain `/api/Authen/Login` (ไม่ verify) | ✅ ADFS ตาม SOP (เติม `water.mwa\` ให้เอง); `AQUADAT2_LOGIN=plain` สำรอง |
+| ต่ออายุ token | `/api/Authen/verify-refresh-token` | ไม่มี | ✅ อัตโนมัติเมื่อ 401 / messageCode 401,402,407 (cookie เดิมใช้ต่อผ่าน alias) |
+| อ่านค่า | `PMisStationList` → `PTransRemPatternList` → `PTransGetNestedheadersPattern` | throw "ไม่พร้อม" | ✅ คืนแถวรูปแบบเดิม `{trans_type,configparam_id,plant_id,trans_dtm,trans_time,trans_value}` |
+| บันทึก | `PTransJsonUpdate` | มี แต่ date ใส่เวลา (24:00 → ISO ผิด), statusCode ไม่บังคับ | ✅ date = `yyyy-MM-ddT00:00:00`, trans_type ตัวเล็ก, ต้อง `success && statusCode==='C'` |
+| อ่านหมายเหตุ | `PREM0101TransRemarkList` | ส่ง `yyyyMMdd` ดิบ, ไม่ตรวจ success | ✅ แปลงเป็น ISO (ท้ายวัน 23:59:59), วันที่ตอบกลับ → `yyyy-MM-dd HH:mm:ss` |
+| เขียนหมายเหตุ | — | throw | ⛔ ยังไม่อยู่ใน SOP → throw ข้อความชัดเจน |
 
-- **ใหม่** [server/services/aquadat2.js](../server/services/aquadat2.js) — ไคลเอนต์ aquadat2:
-  - `login(user,pass)` → `POST /api/Authen/Login` (plain non-AD, ต่อผู้ใช้) → JWT; cache โปรไฟล์ไว้ให้ `/me`
-  - `writeData(token,records)` → `POST /apibackend/api/Trans/PTransJsonUpdate`
-    body `{transUpdateItems:[{date(ISO),time,value(str),configparam_id(num),trans_type,flag_value:"0"}],apiPlantId:0}`
-    สำเร็จเมื่อ `success===true && data.statusCode==='C'`
-  - `readRemarks(token,{...})` → `POST /apibackend/api/REM/PREM0101TransRemarkList` (map camelCase→snake_case)
-  - `readData` / `writeRemark` → **throw** ข้อความชัดเจน (ยังไม่พร้อม — ดูด้านล่าง)
-- **แก้** [server/services/aquadat.js](../server/services/aquadat.js) — เพิ่ม dispatcher บนสุด (`USE_V2`) แล้ว
-  delegate `restLogin/graphqlLogin/writeData/readData/readRemarks/writeRemark/fetchUserProfile` ไป v2 เมื่อเปิด.
-  **call site ทั้ง 11 ที่ไม่ต้องแก้** (ยัง `require('./aquadat')` เหมือนเดิม).
-- **แก้** [server/.env.example](../server/.env.example) — เพิ่ม `AQUADAT_API` + `AQUADAT2_BASE`
+กฎจาก SOP ที่บังคับในโค้ด: ตรวจ `success===true` ทุก call · วันที่ request เป็น ค.ศ. เสมอ (`ceDate` แปลง พ.ศ.→ค.ศ.) ·
+login ครั้งเดียว (แก้ `auth.js` ไม่ให้ fallback ยิงซ้ำใต้ v2 — เดิมรหัสผิด 1 ครั้ง = AD fail 2 ครั้ง) ·
+ตัด `00:00` ที่ `className:"yesterday"` · ตัดซ้ำ (วัน,_id,_time) · ข้าม pattern `isFormula` · cache สถานี/pattern 6 ชม. + จำกัด concurrency 3
 
-## ยังไม่ทำ / ติดอยู่
-- ⛔ **อ่าน REST (readData)** — รอ Fab ปล่อย doc. การถอด `PDim01RawDataList` ต้อง rebuild `aqtable.db`
-  + แก้ปัญหา `tagId ↔ configparam_id` (ฝั่ง Uroboros ทำแล้ว แต่หนักเกินกว่าจะพอร์ตมา LabVenture ตอนนี้).
-  **เปิด v2 แล้วการอ่านจะพัง** → เปิดเฉพาะตอนทดสอบ "เขียน".
-- ⛔ **เขียน remark (writeRemark)** — handoff ถอดเฉพาะ "อ่าน" remark; endpoint เขียนยังไม่ถูกถอด.
-- ⚠ **`/api/Authen/Login` ยังไม่ verify จริง** — handoff step1 บอกว่า non-AD login "มีอยู่" แต่ยังไม่ทดสอบ.
-  ถ้า endpoint นี้ไม่รับ service account/บัญชีผู้ใช้ปกติ ต้องเปลี่ยนไปใช้ ADFS SAML (พอร์ตจาก Uroboros).
-- ⚠ **AD lockout** — ถ้า aquadat2 ผูก AD, การ login ผิดนับเข้า lockout. ควรกันจำนวนครั้ง login ก่อน prod.
+## ไฟล์
+- `server/services/aquadat2.js` — ไคลเอนต์ใหม่ทั้งไฟล์ (ADFS, refresh, read 3 ขั้น, write, remark, debug print)
+- `server/services/aquadat.js` — comment + export `USE_V2`
+- `server/routes/auth.js` — v2: login ครั้งเดียว ไม่ fallback
+- `server/tests/aquadat2.test.js` — unit 16 ข้อ (รวมข้อมูลจริงจาก kit 2 ชุด ถ้ามีไฟล์บนเครื่อง)
+- `server/scripts/e2e_aquadat2_test.js` — E2E 20 ข้อ: server จริง + mock AquaDAT 2.0/ADFS
+- `server/scripts/probe_aquadat2_login.js` — probe ที่ไซต์: login ADFS 1 ครั้ง + อ่านค่า + อ่านหมายเหตุ (read-only)
+- `server/.env.example`, `server/package.json` (`test:aq2`, `e2e:aq2`)
 
-## ทดสอบแล้ว
-- `node -c` ผ่านทั้งสองไฟล์; v1 (ปริยาย) เขียนผ่าน GraphQL เหมือนเดิม (ไม่ regress).
-- Shape test v2 `writeData`: payload/URL/Bearer ตรงสเปก handoff step3; parse success → `return_status:true`.
-- v2 `readData`/`writeRemark` throw ข้อความบอกเหตุชัดเจน.
-- ❗ **ยังไม่ยิง PROD จริง** — ต้อง login ด้วยบัญชีจริง 1 ครั้ง + เขียนค่าที่ revert ได้ ก่อนใช้งานจริง.
+## Debug print
+`AQUADAT2_DEBUG=1` → `[aq2]` ทุก request: route, body (ตัด key ลับ), status, ขนาด, ms, success/messageCode, จำนวน data/items,
+ขั้น ADFS (status/location host/ชื่อ cookie) · token แสดงแค่ 6 ตัวแรก+ความยาว · E2E ตรวจว่าไม่รั่ว password/JWT/refreshToken
 
-## วิธีเปิดใช้ (ตอนทดสอบเขียน)
+## ทดสอบ
 ```powershell
-# server/.env
-AQUADAT_API=v2
-# (ออปชัน) AQUADAT2_BASE=https://aquadat2.mwa.co.th
+cd server; npm run test:aq2     # 16/16
+cd server; npm run e2e:aq2      # 20/20 (+ debug print ของ server และ request ที่ mock ได้รับ)
 ```
-แล้ว login ผ่านหน้าเว็บด้วยบัญชีผู้ใช้ปกติ → ลองบันทึกค่า 1 ช่องที่ย้อนได้.
+ยังไม่ได้ยิง PROD จาก Node (เครื่องนี้อยู่นอก intranet) — ADFS/อ่าน/เขียน/หมายเหตุ ถูกยืนยันกับ PROD แล้วโดย SOP (C# kit)
+
+## ที่ไซต์ (ขั้นถัดไป)
+1. `$env:AQ2_USER='water.mwa\<รหัส>'; $env:AQ2_PASS='<รหัส AD>'; $env:AQUADAT2_DEBUG='1'; node scripts/probe_aquadat2_login.js`
+2. เทียบ `readData` 1 วัน 1 stationtype กับ v1 (ค่าต้องตรง)
+3. ตั้ง `AQUADAT_API=v2` บนเครื่อง deploy → login หน้าเว็บ → บันทึก 1 ช่องที่แก้คืนได้ → ตรวจหน้าเว็บ aquadat2 + `PLogsTransList`
+4. หมายเหตุ: v2 ไม่มี `file_datas` (ไฟล์แนบ = `fileDataList`, ยังไม่ map) และยังเขียนหมายเหตุไม่ได้

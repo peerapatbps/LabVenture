@@ -5,8 +5,8 @@ const REST_BASE = process.env.AQUADAT_REST_BASE || 'http://aquadat.mwa.co.th:120
 const GRAPHQL_URL = process.env.AQUADAT_GRAPHQL_URL || 'https://aquadat.mwa.co.th/graphql';
 
 // ── สลับเวอร์ชัน AquaDAT ──────────────────────────────────────────────────────
-// AQUADAT_API=v2 → login/write/remark วิ่งผ่าน aquadat2 (REST/JWT) ใน services/aquadat2.js
-// ค่าปริยาย v1 (ของเดิม) เพื่อไม่ให้กระทบระบบที่ใช้งานอยู่ — การอ่าน REST ของ v2 ยังไม่พร้อม (รอ doc Fab)
+// AQUADAT_API=v2 → login/read/write/remark วิ่งผ่าน AquaDAT 2.0 (REST/JWT) ใน services/aquadat2.js
+// ตาม SOP_Aquadat2_Read_Write_Remark (24 พ.ย. 2569) — ค่าปริยาย v1 (ของเดิม) จนกว่าจะเปิดใช้ที่ไซต์
 // call site ทุกที่ require('./aquadat') เหมือนเดิม ไม่ต้องแก้: dispatcher ตรงนี้เลือก v1/v2 ให้เอง
 const USE_V2 = process.env.AQUADAT_API === 'v2';
 const v2 = USE_V2 ? require('./aquadat2') : null;
@@ -18,7 +18,7 @@ function getForceFail() { return _forceFail; }
 
 // REST login → returns token string
 async function restLogin(username, password) {
-  if (USE_V2) return v2.login(username, password);   // v2: plain Login (non-AD) ต่อผู้ใช้
+  if (USE_V2) return v2.login(username, password);   // v2: ADFS SAML (SOP บทที่ 2)
   const url = `${REST_BASE}/api/aquaDATService/Enroll`;
   const res = await fetch(url, {
     method: 'POST',
@@ -36,7 +36,7 @@ async function restLogin(username, password) {
 // GraphQL login → returns token string (for write/remarks)
 // SOP ภาคผนวก 3.1: inline logIn mutation, token returned as data.logIn directly
 async function graphqlLogin(username, password) {
-  if (USE_V2) return v2.login(username, password);   // v2: ไม่มี GraphQL login → ใช้ plain Login เดียวกัน
+  if (USE_V2) return v2.login(username, password);   // v2: ไม่มี GraphQL login → ใช้ ADFS เดียวกัน
   const payload = {
     operationName: null,
     variables: {},
@@ -57,7 +57,7 @@ async function graphqlLogin(username, password) {
 
 // Read production data via REST (Intranet only)
 async function readData({ token, plant_id, stationtype_code, begin_dt, end_dt, format = 'json' }) {
-  if (USE_V2) return v2.readData({ token, plant_id, stationtype_code, begin_dt, end_dt, format });  // throws: REST read ยังไม่พร้อม
+  if (USE_V2) return v2.readData({ token, plant_id, stationtype_code, begin_dt, end_dt, format });  // v2: PMisStationList → PTransRemPatternList → PTransGetNestedheadersPattern
   const params = new URLSearchParams({ token, plant_id, stationtype_code, begin_dt, end_dt, format });
   const url = `${REST_BASE}/api/aquaDATService/Data?${params}`;
   const res = await fetch(url, { method: 'GET' });
@@ -191,7 +191,7 @@ async function fetchUserProfile(token) {
 
 // Write a remark to AquaDAT via GraphQL mutation
 async function writeRemark(token, { plant_id = 2, station_id = 20, trans_remark_date, trans_type = '', description }) {
-  if (USE_V2) return v2.writeRemark(token, { plant_id, station_id, trans_remark_date, trans_type, description });  // throws: endpoint ยังไม่ถอด
+  if (USE_V2) return v2.writeRemark(token, { plant_id, station_id, trans_remark_date, trans_type, description });  // throws: ยังไม่อยู่ใน SOP
   const payload = {
     variables: {},
     query: `mutation { update_transaction_remark(
@@ -218,4 +218,4 @@ async function writeRemark(token, { plant_id = 2, station_id = 20, trans_remark_
   return data.data?.update_transaction_remark;
 }
 
-module.exports = { restLogin, graphqlLogin, readData, writeData, readRemarks, writeRemark, fetchUserProfile, setForceFail, getForceFail };
+module.exports = { USE_V2, restLogin, graphqlLogin, readData, writeData, readRemarks, writeRemark, fetchUserProfile, setForceFail, getForceFail };

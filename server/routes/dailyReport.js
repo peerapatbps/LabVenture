@@ -3,7 +3,7 @@ const router = express.Router();
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
-const { computeDailyReport, DR_CONFIGIDS } = require('../services/dailyReport');
+const { computeDailyReport, computeDailyReportWithMisses, DR_CONFIGIDS } = require('../services/dailyReport');
 const { getDb, nowTH } = require('../services/db');
 const { fetchAquadatHistory, fetchAllStationsHistory, fetchDailyReportHistory, fetchOnePattern, DAILY_REPORT_ENTRIES, DAILY_REPORT_STATIONS } = require('../services/aquadatHistory');
 const { getStage } = require('../services/stageMonitor');
@@ -556,6 +556,38 @@ router.get('/debug-cache', (req, res) => {
   if (sid && cid) return res.json(c[sid]?.[cid] ?? null);
   if (sid) return res.json(c[sid] ?? null);
   res.json(Object.fromEntries(Object.entries(c).map(([s, m]) => [s, Object.keys(m || {}).length])));
+});
+
+// ── debug: ค่าที่รายงานหาไม่เจอ (ชื่อพารามิเตอร์ / สถานี / เวลา / เหตุผล / slot ที่มีจริง) ─────────────
+// GET  /api/daily-report/debug-miss?date=…            ใช้ historyCache (หลัง fetch-all)
+// POST /api/daily-report/debug-miss {date, rows:[…]}  rows = แถวรูปแบบ aquaDATService/Data (วัน date-1..date)
+//      → คำนวณโดยไม่เรียก AquaDAT (ป้อนข้อมูลที่ดึงจากที่อื่นได้ เช่น browser)
+function summarizeMisses(date, historyMap) {
+  const { report, misses } = computeDailyReportWithMisses(date, loadSettings(), historyMap);
+  const by = {};
+  for (const m of misses) (by[m.reason] ||= []).push(`${m.station}:${m.configparam_id}@${m.time}`);
+  for (const m of misses) console.log(`[daily-report/miss] ${date} ${m.fn} ${m.station} cfg=${m.configparam_id} "${m.name || '?'}" t=${m.time} → ${m.reason} slots=[${m.available_slots.join(',')}]`);
+  return { date, report, miss_count: misses.length, by_reason: by, misses, nulls: Object.fromEntries(
+    Object.entries(report).filter(([, v]) => v && typeof v === 'object' && !Array.isArray(v))
+      .map(([k, v]) => [k, Object.keys(v).filter(f => v[f] === null)]).filter(([, f]) => f.length)) };
+}
+router.get('/debug-miss', (req, res) => {
+  const { date } = req.query;
+  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return res.status(400).json({ error: 'date required (YYYY-MM-DD)' });
+  const cache = historyCache[date];
+  if (!cache || !Object.keys(cache).length) return res.status(404).json({ error: 'ยังไม่มี cache ของวันนี้ — เรียก /fetch-all ก่อน หรือใช้ POST' });
+  res.json(summarizeMisses(date, cache));
+});
+router.post('/debug-miss', (req, res) => {
+  const { date, rows } = req.body || {};
+  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !Array.isArray(rows)) return res.status(400).json({ error: 'body {date, rows[]} required' });
+  const map = restRowsToHistoryMap(rows, date, Object.keys(DR_CONFIGIDS));
+  const out = summarizeMisses(date, map);
+  // แถวดิบของ cfg ที่ miss — ดูว่ามาจริงเวลาไหน (เช่น 00:00 vs 24:00)
+  const missCfg = new Set(out.misses.map(m => m.configparam_id));
+  out.raw_rows_of_missed = rows.filter(r => missCfg.has(Number(r.configparam_id)))
+    .map(r => `${r.trans_dtm} ${r.trans_time} cfg=${r.configparam_id} v=${r.trans_value}${r.className ? ' class=' + r.className : ''}`).slice(0, 300);
+  res.json(out);
 });
 
 // GET /api/daily-report/debug?date=YYYY-MM-DD  — returns cfgIds per station (temp)

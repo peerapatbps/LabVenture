@@ -5,7 +5,9 @@
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
-    "dev": "node --watch index.js"
+    "dev": "node --watch index.js",
+    "test:aq2": "node --test tests/aquadat2.test.js",
+    "e2e:aq2": "node scripts/e2e_aquadat2_test.js"
   },
   "dependencies": {
     "cookie-parser": "^1.4.6",

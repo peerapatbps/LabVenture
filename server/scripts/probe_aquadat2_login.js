@@ -1,68 +1,50 @@
 // scripts/probe_aquadat2_login.js
-// ทดสอบว่า aquadat2 plain login (POST /api/Authen/Login) ใช้ได้จริงไหม — รันบนเครื่องที่เข้า intranet MWA ได้
+// ทดสอบ AquaDAT 2.0 ตาม SOP_Aquadat2_Read_Write_Remark — รันบนเครื่องที่เข้า intranet MWA ได้
+//   1) login ADFS (6 ขั้น) ครั้งเดียว  2) อ่านค่า (readData) 1 วัน  3) อ่านหมายเหตุ 1 วัน
+// อ่านอย่างเดียว ไม่เขียนข้อมูลใด ๆ; ปิดบัง token
 //
 // วิธีใช้ (PowerShell) — อย่าใส่รหัสในบรรทัดคำสั่ง ให้ตั้ง env ก่อน:
-//   $env:AQ2_USER='<username>'; $env:AQ2_PASS='<password>'; node scripts/probe_aquadat2_login.js
-//   (ออปชัน) $env:AQUADAT2_BASE='https://aquadat2.mwa.co.th'
+//   $env:AQ2_USER='water.mwa\<รหัสพนักงาน>'; $env:AQ2_PASS='<AD password>'; node scripts/probe_aquadat2_login.js
+//   ออปชัน: $env:AQ2_PLANT='2'; $env:AQ2_STTYPE='RWS'; $env:AQ2_DAY='2026-11-23' (ค.ศ., ว่าง = เมื่อวาน)
+//           $env:AQUADAT2_BASE='https://aquadat2.mwa.co.th'; $env:AQUADAT2_LOGIN='plain' (ทดสอบ non-AD)
 //
-// ปลอดภัย: login แค่ครั้งเดียว (กัน AD lockout), ปิดบัง token/refreshToken, ไม่เขียนข้อมูลใด ๆ
-const fetch = require('node-fetch');
-const BASE = (process.env.AQUADAT2_BASE || 'https://aquadat2.mwa.co.th').replace(/\/+$/, '');
+// ระวัง AD lockout: login ผิดนับรวม AD — สคริปต์ยิง login ครั้งเดียวเสมอ
+const aq2 = require('../services/aquadat2');
 
-function mask(s, keep = 6) {
-  if (!s) return s;
-  s = String(s);
-  return s.length <= keep ? '***' : `${s.slice(0, keep)}…(${s.length} chars)`;
-}
+const mask = s => (!s ? s : `${String(s).slice(0, 6)}…(${String(s).length} chars)`);
 
 (async () => {
-  const username = process.env.AQ2_USER;
-  const password = process.env.AQ2_PASS;
-  if (!username || !password) {
+  const { AQ2_USER: user, AQ2_PASS: pass } = process.env;
+  if (!user || !pass) {
     console.error('✗ ต้องตั้ง env AQ2_USER และ AQ2_PASS ก่อน (ห้ามใส่รหัสในบรรทัดคำสั่ง)');
     process.exit(2);
   }
-  const url = `${BASE}/api/Authen/Login`;
-  console.log(`→ POST ${url}`);
-  console.log(`  username: ${username}`);
-  let res, text;
+  const plant = Number(process.env.AQ2_PLANT || 2);
+  const sttype = process.env.AQ2_STTYPE || 'RWS';
+  const day = process.env.AQ2_DAY || new Date(Date.now() + 7 * 3600e3 - 86400e3).toISOString().slice(0, 10);
+
+  console.log(`→ login ${aq2.V2_BASE} (${process.env.AQUADAT2_LOGIN || 'adfs'}) user=${user}`);
+  let token;
   try {
-    res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-      body: JSON.stringify({ username, password }),
-      timeout: 20000,
-    });
-    text = await res.text();
+    token = await aq2.login(user, pass);
   } catch (e) {
-    console.error(`✗ เชื่อมต่อไม่ได้: ${e.message}`);
-    console.error('  (ถ้าเป็น ENOTFOUND/getaddrinfo = เครื่องนี้ไม่ได้อยู่บน intranet MWA)');
+    console.error(`✗ LOGIN ไม่สำเร็จ: ${e.message}`);
+    if (/ENOTFOUND|getaddrinfo/.test(e.message)) console.error('  (เครื่องนี้ไม่ได้อยู่บน intranet MWA)');
     process.exit(1);
   }
-  console.log(`← HTTP ${res.status} ${res.statusText}`);
-  let data; try { data = JSON.parse(text); } catch { data = null; }
-  if (!data) {
-    console.log('  body (ไม่ใช่ JSON):', text.slice(0, 400));
-    console.log(res.status === 404
-      ? '\n⟹ 404 = ไม่มี endpoint นี้ → plain Login ใช้ไม่ได้ ต้องไปทาง ADFS SAML'
-      : '\n⟹ ตอบไม่เป็น JSON — ดู body ด้านบน');
-    process.exit(res.ok ? 0 : 1);
-  }
-  console.log('  envelope:', JSON.stringify({
-    success: data.success, message: data.message, messageCode: data.messageCode,
-  }));
-  const d = data.data || {};
-  if (data.success === true && d.token) {
-    console.log('✓ LOGIN สำเร็จ — plain Login ใช้ได้!');
-    console.log('  data keys:', Object.keys(d).join(', '));
-    console.log('  token:', mask(d.token), '| refreshToken:', mask(d.refreshToken));
-    console.log('  profile:', JSON.stringify({
-      userId: d.userId, fullName: d.fullName, positionName: d.positionName,
-      tokenExpire: d.tokenExpire, tokenTimeoutMins: d.tokenTimeoutMins,
-    }));
-    process.exit(0);
-  }
-  console.log('✗ LOGIN ไม่สำเร็จ —', data.message || `(messageCode ${data.messageCode})`);
-  console.log('  (ถ้าเป็นรหัสผิด/บัญชีถูกปฏิเสธ = endpoint มีจริงแต่ไม่รับ cred นี้)');
-  process.exit(1);
+  const p = await aq2.fetchUserProfile(token);
+  console.log(`✓ LOGIN สำเร็จ token=${mask(token)} profile=${JSON.stringify(p)}`);
+
+  try {
+    const t0 = Date.now();
+    const rows = await aq2.readData({ token, plant_id: plant, stationtype_code: sttype, begin_dt: day, end_dt: day });
+    console.log(`✓ readData plant=${plant} ${sttype} ${day}: ${rows.length} แถว (${Date.now() - t0} ms)`);
+    console.table(rows.slice(0, 8));
+  } catch (e) { console.error(`✗ readData: ${e.message}`); }
+
+  try {
+    const r = await aq2.readRemarks(token, { plant_id: plant, station_id: 0, begin_dt: day, end_dt: day });
+    console.log(`✓ readRemarks ${day}: ${r.length} รายการ`);
+    for (const x of r.slice(0, 3)) console.log(`  [${x.trans_type}] ${x.trans_remark_date} ${String(x.description).slice(0, 80)}`);
+  } catch (e) { console.error(`✗ readRemarks: ${e.message}`); }
 })();

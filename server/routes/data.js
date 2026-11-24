@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { readData, readRemarks, writeRemark } = require('../services/aquadat');
+const { USE_V2, readData, readRemarks, writeRemark } = require('../services/aquadat');
 
 function requireAuth(req, res, next) {
   if (!req.cookies?.aquadat_token) return res.status(401).json({ error: 'Not authenticated' });
@@ -55,6 +55,20 @@ router.post('/remarks', requireAuth, async (req, res) => {
       description,
     });
     res.json({ ok: true, result });
+  } catch (err) {
+    res.status(502).json({ error: err.message });
+  }
+});
+
+// Debug (AquaDAT 2.0 เท่านั้น): ดู pattern ทั้งหมด + หา configparam ว่าอยู่ pattern ไหน มีค่าไหม — อ่านอย่างเดียว
+//   GET /api/data/aq2/diagnose?plant_id=2&date=2026-11-23&ids=873,875
+router.get('/aq2/diagnose', requireAuth, async (req, res) => {
+  if (!USE_V2) return res.status(400).json({ error: 'ใช้ได้เฉพาะ AQUADAT_API=v2' });
+  const ids = String(req.query.ids || '').split(',').map(Number).filter(Number.isFinite);
+  try {
+    res.json(await require('../services/aquadat2').diagnose(req.cookies.aquadat_token, {
+      plant_id: req.query.plant_id || 2, date: req.query.date, configparam_ids: ids,
+    }));
   } catch (err) {
     res.status(502).json({ error: err.message });
   }

@@ -1,47 +1,172 @@
 // services/aquadat2.js
 // ─────────────────────────────────────────────────────────────────────────────
-// ไคลเอนต์ aquadat2 (เวอร์ชัน 2 ของ AquaDAT) — React SPA + ASP.NET Core, REST ทั้งหมด
-// ref handoff: C:\Users\peera\OneDrive\Desktop\Uroboros\Uroboros\Uroboros\handoff\Aquadat2
+// ไคลเอนต์ AquaDAT 2.0 (https://aquadat2.mwa.co.th) — REST + JWT
+// อ้างอิงหลัก: Uroboros\handoff\Aquadat2\SOP_Aquadat2_Read_Write_Remark.docx (24 พ.ย. 2569)
 //
-// ขอบเขตที่ทำได้ตอนนี้ (verified ในฝั่ง Uroboros แล้ว):
-//   • login     → POST /api/Authen/Login {username,password}  (non-AD plain login ต่อผู้ใช้)
-//   • writeData → POST /apibackend/api/Trans/PTransJsonUpdate  (แทน GraphQL update_transaction_datavalues)
-//   • readRemarks → POST /apibackend/api/REM/PREM0101TransRemarkList
+//   งาน            endpoint (POST ใต้ /apibackend, Bearer JWT)          SOP
+//   login          ADFS SAML 6 ขั้น → /api/Authen/Saml/loginbypass      บทที่ 2 การยืนยันตัวตน
+//   refresh        /api/Authen/verify-refresh-token                     (เมื่อ 401 / messageCode 401,402,407)
+//   readData       Mis/PMisStationList → Trans/PTransRemPatternList
+//                  → Trans/PTransGetNestedheadersPattern (pattern × วัน) ขั้นที่ 2.1–2.3
+//   writeData      Trans/PTransJsonUpdate                               การบันทึกข้อมูล
+//   readRemarks    REM/PREM0101TransRemarkList                          การเรียกอ่านหมายเหตุ
+//   writeRemark    — ยังไม่มีใน SOP → throw ข้อความชัดเจน
 //
-// ยังไม่พร้อม (รอ doc REST จาก Fab / ยังไม่ถอดใน handoff):
-//   • readData   — raw read ยังไม่ปล่อย doc + ต้อง rebuild aqtable.db (tagId↔configparam)
-//   • writeRemark — endpoint เขียน remark ยังไม่ถูกถอด (handoff ถอดเฉพาะ "อ่าน" remark)
-//   ฟังก์ชันสองตัวนี้จะ throw ข้อความชัดเจนเมื่อถูกเรียกใต้ v2
-//
-// ความต่างจาก v1 (สรุปจาก 03_trans_update.md):
-//   auth  : v1 opaque token (Enroll)         → v2 HS256 JWT อายุ 12 ชม. (Login/loginbypass)
-//   write : v1 GraphQL mutation string       → v2 REST JSON {transUpdateItems[], apiPlantId}
-//   ฟิลด์ต่อ item เหมือนเดิมทุกตัว: date,time,value,configparam_id,trans_type,flag_value
-//   ตรวจสำเร็จ: v1 return_status===true      → v2 success===true && data.statusCode==='C'
+// ข้อควรจำจาก SOP:
+//   1. HTTP 200 ยังไม่พอ ต้องตรวจ success === true ทุกครั้ง
+//   2. วันที่ใน request ต้องเป็น ค.ศ. (เครื่องปฏิทินไทยส่ง 2569 → ได้ผลว่างเงียบ ๆ) — ทุกวันที่ผ่าน ceDate()
+//   3. Login ผิดนับรวม AD lockout — login ครั้งเดียวต่อรอบ ไม่ retry รหัส ใช้ refresh token แทน
 // ─────────────────────────────────────────────────────────────────────────────
-const fetch = require('node-fetch');
 require('dotenv').config();
 
-const V2_BASE = (process.env.AQUADAT2_BASE || 'https://aquadat2.mwa.co.th').replace(/\/+$/, '');
+let _fetch = require('node-fetch');
+// สำหรับ test เท่านั้น — ฉีด fetch ปลอมเข้าไปแทน network จริง
+function __setFetch(f) { _fetch = f; }
 
-// โปรไฟล์ผู้ใช้ที่ได้ตอน login (v2 คืนมาใน response เลย) — cache ไว้ด้วย token
-// ให้ /me (fetchUserProfile) อ่านกลับได้โดยไม่ต้องยิง endpoint เพิ่ม (v2 ไม่มี get_user_info ตรง ๆ)
-const profileByToken = new Map();
-function rememberProfile(token, profile) {
-  if (!token || !profile) return;
-  if (profileByToken.size > 300) profileByToken.clear();
-  profileByToken.set(token, profile);
+const V2_BASE = (process.env.AQUADAT2_BASE || 'https://aquadat2.mwa.co.th').replace(/\/+$/, '');
+const AD_DOMAIN = process.env.AQUADAT2_AD_DOMAIN || 'water.mwa';
+// AQUADAT2_LOGIN=plain → ใช้ POST /api/Authen/Login (non-AD) แทน ADFS (ค่าปริยาย adfs ตาม SOP)
+const LOGIN_MODE = (process.env.AQUADAT2_LOGIN || 'adfs').toLowerCase();
+const READ_CONCURRENCY = Math.max(1, parseInt(process.env.AQUADAT2_READ_CONCURRENCY || '3', 10));
+const TIMEOUT = 30000;
+
+// ── debug print ──────────────────────────────────────────────────────────────
+// AQUADAT2_DEBUG=1 → log ทุก request (route, status, ขนาด, เวลา, success/messageCode)
+// ไม่ log รหัสผ่าน / JWT / refreshToken / SAMLResponse เด็ดขาด — token แสดงแค่ 6 ตัวแรก + ความยาว
+const DEBUG = /^(1|true|yes|on)$/i.test(process.env.AQUADAT2_DEBUG || '');
+function maskTok(t) { return t ? `${String(t).slice(0, 6)}…(${String(t).length})` : '-'; }
+function dbg(...a) { if (DEBUG) console.log('[aq2]', ...a); }
+// body ที่ปลอดภัยต่อการ log: ตัด key ที่เป็นความลับ และย่อ array ยาว
+function safeBody(b) {
+  if (!b || typeof b !== 'object') return '';
+  const j = JSON.stringify(b, (k, v) => (/^(password|token|refreshToken|SAMLResponse)$/i.test(k) ? '***' : v));
+  return j.length > 300 ? j.slice(0, 300) + '…' : j;
 }
 
-// สร้างชื่อไทยแบบเดียวกับ v1 fetchUserProfile: title+first (ไม่เว้นวรรค) + " " + last
+// ── วันที่ ────────────────────────────────────────────────────────────────────
+// คืน "yyyy-MM-dd" แบบ ค.ศ. เสมอ — รับ yyyy-MM-dd, yyyyMMdd, ISO; ปี > 2400 ถือเป็น พ.ศ. แล้วลบ 543
+function ceDate(s) {
+  const str = String(s || '').trim();
+  const m = str.match(/^(\d{4})-?(\d{2})-?(\d{2})/);
+  if (!m) throw new Error(`aquadat2: วันที่ไม่ถูกรูปแบบ "${str}" (ต้องเป็น yyyy-MM-dd)`);
+  let y = parseInt(m[1], 10);
+  if (y > 2400) y -= 543;
+  return `${y}-${m[2]}-${m[3]}`;
+}
+function addDays(ymd, n) {
+  const [y, m, d] = ymd.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + n));
+  return dt.toISOString().slice(0, 10);   // UTC ISO = ค.ศ. เสมอ ไม่ขึ้นกับ locale เครื่อง
+}
+function daysBetween(begin, end) {
+  const out = [];
+  for (let d = begin; d <= end && out.length < 62; d = addDays(d, 1)) out.push(d);
+  return out;
+}
+// "11/24/2026 07:33:00" (MM/dd/yyyy ค.ศ.) → "2026-11-24 07:33:00"
+function mdyToIso(s) {
+  const m = String(s || '').match(/^(\d{2})\/(\d{2})\/(\d{4})(?:\s+(\d{2}:\d{2}(?::\d{2})?))?/);
+  if (!m) return s || '';
+  return `${m[3]}-${m[1]}-${m[2]}${m[4] ? ' ' + m[4] : ''}`;
+}
+
+// ── cookie jar ขั้นต่ำ (สำหรับ SAML hop) ───────────────────────────────────────
+class CookieJar {
+  constructor() { this.map = new Map(); }   // host → Map(name → value)
+  store(url, res) {
+    const host = new URL(url).host;
+    const raw = typeof res.headers.raw === 'function' ? (res.headers.raw()['set-cookie'] || []) : [];
+    if (!raw.length) return;
+    const jar = this.map.get(host) || new Map();
+    for (const c of raw) {
+      const first = c.split(';')[0];
+      const eq = first.indexOf('=');
+      if (eq > 0) jar.set(first.slice(0, eq).trim(), first.slice(eq + 1).trim());
+    }
+    this.map.set(host, jar);
+  }
+  header(url) {
+    const jar = this.map.get(new URL(url).host);
+    return jar && jar.size ? [...jar].map(([k, v]) => `${k}=${v}`).join('; ') : undefined;
+  }
+}
+
+async function hop(jar, url, { method = 'GET', form, json } = {}) {
+  const headers = { 'User-Agent': 'LabVenture-aq2/1.0', Accept: 'text/html,application/json' };
+  const ck = jar.header(url);
+  if (ck) headers.Cookie = ck;
+  let body;
+  if (form) { headers['Content-Type'] = 'application/x-www-form-urlencoded'; body = new URLSearchParams(form).toString(); }
+  if (json) { headers['Content-Type'] = 'application/json'; body = JSON.stringify(json); }
+  const t0 = Date.now();
+  const res = await _fetch(url, { method, headers, body, redirect: 'manual', timeout: TIMEOUT });
+  jar.store(url, res);
+  const text = await res.text();
+  if (DEBUG) {
+    const u = new URL(url);
+    const ckNames = (typeof res.headers.raw === 'function' ? res.headers.raw()['set-cookie'] || [] : []).map(c => c.split('=')[0]);
+    dbg(`  ${method} ${u.host}${u.pathname} → ${res.status} ${text.length}B ${Date.now() - t0}ms`
+      + (res.headers.get('location') ? ` location=${new URL(res.headers.get('location'), url).host}${new URL(res.headers.get('location'), url).pathname}` : '')
+      + (ckNames.length ? ` set-cookie=[${ckNames.join(',')}]` : ''));
+  }
+  return { status: res.status, location: res.headers.get('location'), text, url };
+}
+
+const htmlDecode = s => String(s || '')
+  .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+  .replace(/&quot;/g, '"').replace(/&#39;|&#x27;/g, "'")
+  .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(+n))
+  .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCharCode(parseInt(n, 16)));
+const abs = (u, base) => new URL(htmlDecode(u), base).toString();
+
+function parseLoginForm(html, pageUrl) {
+  const fm = html.match(/<form\b[^>]*\bid=["']?loginForm["']?[^>]*>/i);
+  if (!fm) return null;
+  const am = fm[0].match(/\baction=["']([^"']+)["']/i);
+  const fields = {};
+  for (const inp of html.match(/<input\b[^>]*>/gi) || []) {
+    const attr = k => { const m = inp.match(new RegExp(`\\b${k}=["']([^"']*)["']`, 'i')); return m ? htmlDecode(m[1]) : null; };
+    const name = attr('name');
+    if (!name || /^submit$/i.test(attr('type') || '')) continue;
+    if (!(name in fields)) fields[name] = attr('value') || '';
+  }
+  return { action: am ? abs(am[1], pageUrl) : pageUrl, fields };
+}
+function parseSamlResponse(html) {
+  const sm = html.match(/name=["']SAMLResponse["'][^>]*\bvalue=["']([^"']+)["']/i);
+  if (!sm) return null;
+  const rm = html.match(/name=["']RelayState["'][^>]*\bvalue=["']([^"']*)["']/i);
+  const am = html.match(/<form\b[^>]*\baction=["']([^"']*Acs[^"']*)["']/i);
+  return { samlResponse: htmlDecode(sm[1]), relayState: rm ? htmlDecode(rm[1]) : '', acs: am ? htmlDecode(am[1]) : '/Saml2/Acs' };
+}
+function extractOneTimeToken(location, body) {
+  for (const src of [location || '', body || '']) {
+    const m = src.match(/adfs_bypasstoken[^"'<>\s]*[?&]token=([^"'&<>\s\\]+)/i) || src.match(/[?&]token=([^"'&<>\s\\]+)/i);
+    if (m) return htmlDecode(decodeURIComponent(m[1]));
+  }
+  return null;
+}
+function adfsErrorText(html) {
+  const m = html.match(/id=["']errorText["'][^>]*>([^<]*)</i);
+  return m ? m[1].trim() : '';
+}
+
+// ── session store: token → { refreshToken, profile } + alias หลัง refresh ───────
+const sessions = new Map();
+const aliases = new Map();   // token เดิม (ใน cookie ผู้ใช้) → token ใหม่หลัง refresh
+function rememberSession(token, data) {
+  if (!token) return;
+  if (sessions.size > 500) { sessions.clear(); aliases.clear(); }
+  sessions.set(token, { refreshToken: data.refreshToken || null, profile: toProfile(data) });
+}
+function current(token) { let t = token, g = 0; while (aliases.has(t) && g++ < 10) t = aliases.get(t); return t; }
+
 function thaiName(d) {
   if (!d) return null;
   if (d.fullName) return d.fullName;
   const firstPart = [d.title, d.firstName].filter(Boolean).join('');
-  const name = [firstPart, d.lastName].filter(Boolean).join(' ');
-  return name || null;
+  return [firstPart, d.lastName].filter(Boolean).join(' ') || null;
 }
-
 function toProfile(d) {
   if (!d) return null;
   return {
@@ -52,131 +177,346 @@ function toProfile(d) {
   };
 }
 
-// ── login (plain, non-AD) ────────────────────────────────────────────────────
-// POST /api/Authen/Login {username,password} → { data:{ token, refreshToken, ... }, success, messageCode }
-// คืน token string (ให้เข้ากับ interface v1 ที่ auth.js คาดหวัง) และ cache โปรไฟล์ไว้ให้ /me
-async function login(username, password) {
-  const url = `${V2_BASE}/api/Authen/Login`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-    body: JSON.stringify({ username, password }),
-    timeout: 20000,
-  });
-  const text = await res.text();
-  let data; try { data = JSON.parse(text); } catch { data = null; }
-  if (!res.ok || !data) throw new Error(`aquadat2 login failed: ${res.status} ${text.slice(0, 200)}`);
-  if (data.success === false) throw new Error(data.message || 'aquadat2 login rejected');
-  const d = data.data || {};
-  const token = d.token;
-  if (!token) throw new Error('No token in aquadat2 login response');
-  rememberProfile(token, toProfile(d));
-  return token;
+// AD ต้องเป็น domain\user (SOP: water.mwa\<samaccount>) — ใส่ domain ให้ถ้าผู้ใช้พิมพ์แค่รหัสพนักงาน
+function qualifyUser(u) {
+  const s = String(u || '').trim();
+  return /[\\@]/.test(s) ? s : `${AD_DOMAIN}\\${s}`;
 }
 
-// ── fetchUserProfile ─────────────────────────────────────────────────────────
-// v2 ไม่มี endpoint โปรไฟล์จาก token เปล่า ๆ → อ่านจาก cache ที่เก็บไว้ตอน login
-// ถ้าไม่มีใน cache (เช่น server restart) คืน null แบบ best-effort เหมือน v1 ที่ยอม null ได้
-async function fetchUserProfile(token) {
-  return profileByToken.get(token) || null;
-}
-
-// ── writeData (transaction) ──────────────────────────────────────────────────
-// แปลง record ของ LabVenture → transUpdateItems แล้ว POST /apibackend/api/Trans/PTransJsonUpdate
-function toIsoDate(r) {
-  // v2 อยากได้ date เป็น ISO datetime เต็ม (slot จริงคีย์ด้วย time); v1 record มักเป็น "yyyy-MM-dd"
-  const d = String(r.trans_dtm || r.date || '').trim();
-  const t = String(r.trans_time || r.time || '').trim();
-  if (!d) return new Date().toISOString().slice(0, 19);     // ไม่มีวันที่ → ใช้เวลาปัจจุบัน
-  if (d.includes('T')) return d.slice(0, 19);               // ISO อยู่แล้ว
-  const hhmm = /^\d{2}:\d{2}$/.test(t) ? t : '00:00';
-  return `${d}T${hhmm}:00`;                                 // ประกอบเป็น ISO
-}
-
-async function writeData(token, records) {
-  const transUpdateItems = records.map(r => ({
-    date:           toIsoDate(r),
-    time:           String(r.trans_time ?? r.time ?? ''),
-    value:          String(r.trans_value ?? r.value ?? ''),
-    configparam_id: Number(r.configparam_id),
-    trans_type:     String(r.trans_type ?? ''),
-    flag_value:     '0',
-  }));
-  const body = { transUpdateItems, apiPlantId: 0 };   // 0 = ให้ server อนุมานจาก item/session
-  const url = `${V2_BASE}/apibackend/api/Trans/PTransJsonUpdate`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Accept': 'application/json',
-      'Authorization': `Bearer ${token}`,
-    },
-    body: JSON.stringify(body),
-    timeout: 20000,
-  });
-  const text = await res.text();
-  let data; try { data = JSON.parse(text); } catch { data = null; }
-  if (!res.ok || !data) throw new Error(`aquadat2 write failed: ${res.status} ${text.slice(0, 200)}`);
-  // สำเร็จเมื่อ success===true และ data.statusCode==='C' (บันทึกสำเร็จ)
-  if (data.success !== true || (data.data && data.data.statusCode && data.data.statusCode !== 'C')) {
-    throw new Error(data.data?.statusMessage || data.message || 'aquadat2 write returned non-success');
+// ── login ────────────────────────────────────────────────────────────────────
+// ADFS SAML 6 ขั้น (SOP บทที่ 2) — ยิงครั้งเดียวต่อการเรียก ไม่ลองรหัสซ้ำ (กัน AD lockout)
+async function loginAdfs(username, password) {
+  const jar = new CookieJar();
+  dbg(`login ADFS user=${qualifyUser(username)} base=${V2_BASE}`);
+  // 1. GET /api/Authen/Saml/login → 303 ไป ADFS + cookie Saml2.<RelayState>
+  const s1 = await hop(jar, `${V2_BASE}/api/Authen/Saml/login`);
+  if (![302, 303].includes(s1.status) || !s1.location) throw new Error(`aquadat2 login: ขั้น 1 ได้ ${s1.status} (คาด 303 ไป ADFS)`);
+  const adfsUrl = abs(s1.location, s1.url);
+  // 2. GET หน้า ADFS → ฟอร์ม #loginForm
+  const s2 = await hop(jar, adfsUrl);
+  const form = parseLoginForm(s2.text, adfsUrl);
+  if (!form) throw new Error(`aquadat2 login: ขั้น 2 ไม่พบฟอร์ม ADFS (HTTP ${s2.status})`);
+  // 3. POST UserName/Password (AuthMethod=FormsAuthentication) → หน้า auto-post SAMLResponse
+  const fields = { ...form.fields, UserName: qualifyUser(username), Password: password };
+  if (!fields.AuthMethod) fields.AuthMethod = 'FormsAuthentication';
+  let s3 = await hop(jar, form.action, { method: 'POST', form: fields });
+  for (let g = 0; [302, 303].includes(s3.status) && s3.location && g < 5; g++) s3 = await hop(jar, abs(s3.location, s3.url));
+  const saml = parseSamlResponse(s3.text);
+  dbg(`  ขั้น 3 SAMLResponse=${saml ? 'พบ' : 'ไม่พบ'}`);
+  if (!saml) {
+    const err = adfsErrorText(s3.text);
+    throw new Error(`aquadat2 login: ADFS ปฏิเสธ${err ? ` — ${err}` : ''} (ตรวจ username/password; ระวัง AD lockout)`);
   }
-  // คืนรูปให้ใกล้ v1 (return_status/return_message) เผื่อ caller ตรวจ
-  return {
-    return_status: true,
-    return_message: data.data?.statusMessage || data.message || 'ok',
-    returnId: data.data?.returnId,
-    statusCode: data.data?.statusCode,
-  };
+  // 4. POST /Saml2/Acs → 200 + AuthCookie; one-time token อยู่ใน body
+  const s4 = await hop(jar, abs(saml.acs, V2_BASE), { method: 'POST', form: { SAMLResponse: saml.samlResponse, ...(saml.relayState ? { RelayState: saml.relayState } : {}) } });
+  const once = extractOneTimeToken(s4.location, s4.text);
+  dbg(`  ขั้น 4 one-time token=${maskTok(once)}`);
+  if (!once) throw new Error(`aquadat2 login: ขั้น 4 (ACS) ไม่พบ one-time token (HTTP ${s4.status})`);
+  // 5. POST /api/Authen/Saml/loginbypass {token} → data.token (JWT), data.refreshToken
+  const s5 = await hop(jar, `${V2_BASE}/api/Authen/Saml/loginbypass`, { method: 'POST', json: { token: once } });
+  let j; try { j = JSON.parse(s5.text); } catch { j = null; }
+  const d = j?.data;
+  if (!d?.token) throw new Error(`aquadat2 login: loginbypass ไม่คืน token (HTTP ${s5.status})`);
+  dbg(`  ขั้น 5 JWT=${maskTok(d.token)} refresh=${d.refreshToken ? 'มี' : 'ไม่มี'} tokenTimeoutMins=${d.tokenTimeoutMins ?? '?'} userId=${d.userId ?? '?'}`);
+  return d;
 }
 
-// ── readRemarks ──────────────────────────────────────────────────────────────
-// POST /apibackend/api/REM/PREM0101TransRemarkList (step5) — คืน rows ใน items[], page ด้วย gridCriteria
-// map ชื่อฟิลด์ v2(camelCase) → v1(snake_case) ให้ caller เดิมใช้ต่อได้ (description delimiter "|" เหมือนกัน)
-async function readRemarks(token, { plant_id, station_id = 0, begin_dt, end_dt }) {
-  const out = [];
-  let page = 1, totalPage = 1;
-  do {
-    const body = {
-      gridCriteria: { pageSize: 100, page, sortBy: '', sortDir: '', totalItems: 0, totalPage: 0 },
-      transRemarkId: 0, userId: '', plantId: Number(plant_id), stationId: Number(station_id),
-      transRemarkDate: begin_dt, transRemarkDateEnd: end_dt, remarkType: '', keyword: '',
-    };
-    const res = await fetch(`${V2_BASE}/apibackend/api/REM/PREM0101TransRemarkList`, {
+async function loginPlain(username, password) {
+  const res = await _fetch(`${V2_BASE}/api/Authen/Login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ username, password }),
+    timeout: TIMEOUT,
+  });
+  const text = await res.text();
+  let j; try { j = JSON.parse(text); } catch { j = null; }
+  if (!res.ok || !j) throw new Error(`aquadat2 login failed: ${res.status} ${text.slice(0, 200)}`);
+  if (j.success !== true || !j.data?.token) throw new Error(j.message || 'aquadat2 login rejected');
+  return j.data;
+}
+
+// คืน token string (interface เดียวกับ v1) — 6. ทุกคำขอถัดไปแนบ Authorization: Bearer <token>
+async function login(username, password) {
+  const d = LOGIN_MODE === 'plain' ? await loginPlain(username, password) : await loginAdfs(username, password);
+  rememberSession(d.token, d);
+  return d.token;
+}
+
+async function refresh(token) {
+  const sess = sessions.get(token);
+  if (!sess?.refreshToken) return null;
+  const res = await _fetch(`${V2_BASE}/api/Authen/verify-refresh-token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ token: sess.refreshToken }),
+    timeout: TIMEOUT,
+  });
+  let j; try { j = await res.json(); } catch { j = null; }
+  const nt = j?.data?.token;
+  dbg(`refresh ${maskTok(token)} → ${nt ? maskTok(nt) : 'FAILED'} (HTTP ${res.status})`);
+  if (!nt) return null;
+  sessions.set(nt, { refreshToken: j.data.refreshToken || sess.refreshToken, profile: sess.profile });
+  aliases.set(token, nt);
+  return nt;
+}
+
+// ── POST กลาง: Bearer + ตรวจ success + refresh 1 ครั้งเมื่อ token หมดอายุ ─────────
+async function post(token, route, body, { envelope = 'data' } = {}) {
+  let tk = current(token);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const t0 = Date.now();
+    const res = await _fetch(`${V2_BASE}/apibackend${route}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', 'Authorization': `Bearer ${token}` },
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', Authorization: `Bearer ${tk}` },
       body: JSON.stringify(body),
-      timeout: 20000,
+      timeout: TIMEOUT,
     });
     const text = await res.text();
-    let data; try { data = JSON.parse(text); } catch { data = null; }
-    if (!res.ok || !data) throw new Error(`aquadat2 readRemarks failed: ${res.status} ${text.slice(0, 200)}`);
-    for (const it of (data.items || [])) {
-      out.push({
-        trans_remark_id:  it.transRemarkId,
-        plant_id:         it.plantId,
-        station_id:       it.stationId,
-        station_name_th:  it.stationNameTh,
-        trans_type:       it.transType,
-        trans_remark_date: it.transRemarkDate,
-        description:      it.description,
-        created_user:     it.createdUser,
-        created_dtm:      it.createdDtm,
-        updated_dtm:      it.updatedDtm,
-      });
+    let j; try { j = JSON.parse(text); } catch { j = null; }
+    if (DEBUG) {
+      const n = Array.isArray(j?.data) ? `data[${j.data.length}]` : Array.isArray(j?.items) ? `items[${j.items.length}]` : '';
+      dbg(`POST ${route} ${safeBody(body)} → ${res.status} ${text.length}B ${Date.now() - t0}ms success=${j?.success} messageCode=${j?.messageCode} ${n} bearer=${maskTok(tk)}`);
     }
-    totalPage = data.gridCriteria?.totalPage || 1;
-    page += 1;
-  } while (page <= totalPage);
+    const expired = res.status === 401 || [401, 402, 407].includes(Number(j?.messageCode));
+    if (expired && attempt === 0) {
+      const nt = await refresh(tk).catch(() => null);
+      if (nt) { tk = nt; continue; }
+    }
+    if (!res.ok || !j) {
+      // payload ผิด → RFC 9110 {title, errors} บอกฟิลด์ที่ผิด
+      const detail = j?.errors ? ` ${JSON.stringify(j.errors).slice(0, 200)}` : ` ${text.slice(0, 200)}`;
+      throw new Error(`aquadat2 ${route}: HTTP ${res.status}${j?.title ? ` ${j.title}` : ''}${detail}`);
+    }
+    if (j.success !== true) throw new Error(`aquadat2 ${route}: success=false ${j.message || `(messageCode ${j.messageCode})`}`);
+    return envelope === 'raw' ? j : j.data;
+  }
+  throw new Error(`aquadat2 ${route}: token หมดอายุและ refresh ไม่สำเร็จ — กรุณา login ใหม่`);
+}
+
+async function fetchUserProfile(token) {
+  const s = sessions.get(current(token)) || sessions.get(token);
+  return s?.profile || null;
+}
+
+// ── readData (SOP ขั้นที่ 2.1–2.3) ─────────────────────────────────────────────
+// cache รายชื่อสถานี/pattern (master data แทบไม่เปลี่ยน) ลดจำนวน call ต่อระบบ
+const META_TTL = 6 * 3600 * 1000;
+const metaCache = new Map();
+async function cached(key, fn) {
+  const hit = metaCache.get(key);
+  if (hit && Date.now() - hit.at < META_TTL) return hit.v;
+  const v = await fn();
+  metaCache.set(key, { at: Date.now(), v });
+  return v;
+}
+
+// varData = ข้อความ JSON ของแถวคั่นจุลภาค (ไม่มีวงเล็บนอกสุด) → ครอบ [ ] ก่อน parse
+function parseVarData(varData) {
+  const s = String(varData || '').trim();
+  if (!s) return [];
+  try { return JSON.parse(s.startsWith('[[') ? s : `[${s}]`); }
+  catch { return JSON.parse(s); }   // บาง response อาจเป็น array สมบูรณ์อยู่แล้ว
+}
+
+// แปลง grid ของ 1 pattern × 1 วัน → แถวรูปแบบเดิมของ aquaDATService/Data
+function flattenPattern(data, day, transType, plantId) {
+  const rows = [];
+  for (const blk of Array.isArray(data) ? data : []) {
+    for (const dp of blk?.datasPattern || []) {
+      for (const row of parseVarData(dp?.varData)) {
+        for (const c of Array.isArray(row) ? row : []) {
+          if (!c || c._id == null) continue;                        // คอลัมน์เวลา (bgColor time_series)
+          const value = c.value == null ? '' : String(c.value).trim();
+          if (value === '') continue;                                // ยังไม่มีค่า
+          if (String(c.className || '').toLowerCase() === 'yesterday') continue;  // 00:00 = 24:00 ของวันก่อน
+          const time = String(c._time || '').slice(0, 5);
+          if (!/^\d{2}:\d{2}$/.test(time)) continue;
+          rows.push({
+            trans_type: transType,
+            configparam_id: Number(c._id),
+            plant_id: Number(plantId),
+            trans_dtm: day,
+            trans_time: time,
+            trans_value: value,
+          });
+        }
+      }
+    }
+  }
+  return rows;
+}
+
+// เลือก pattern ที่จะอ่าน (ต่อสถานี):
+//   SOP บอก "isFormula == false" แต่ข้อมูลจริงพบว่า isFormula=true มี 2 แบบ:
+//   (ก) pattern "<ชื่อ> (Formula)" ที่เป็นมุมมองสูตรของ pattern ปกติชื่อเดียวกัน เช่น 348 "FLOW RPS1 (Formula)" ↔ 20 "FLOW RPS1" → ข้าม
+//   (ข) pattern ที่มีแต่แบบ isFormula เช่น DPS 258 "1-FLOW, PRESSURE, POWER, SPEED (ทุก 1 ชั่วโมง)"
+//       ถือค่ารายชั่วโมงจริง (cfg 873/875/876/878) → ต้องอ่าน ไม่งั้นรายงานประจำวันฝั่ง DPS เป็น null
+//   เรียง pattern ปกติก่อน เพื่อให้ค่าจาก pattern ปกติชนะตอนตัดซ้ำ
+const normName = n => String(n || '').replace(/\(\s*formula\s*\)/ig, '').replace(/\s+/g, ' ').trim().toLowerCase();
+function selectPatterns(list, types) {
+  const ps = (list || []).filter(p => p && types.includes(String(p.transType || '').toUpperCase()));
+  const plainNames = new Set(ps.filter(p => !p.isFormula).map(p => normName(p.patternName)));
+  const keep = ps.filter(p => !p.isFormula || !plainNames.has(normName(p.patternName)));
+  return keep.sort((a, b) => Number(!!a.isFormula) - Number(!!b.isFormula));
+}
+
+async function pool(items, n, fn) {
+  const out = new Array(items.length);
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => {
+    while (i < items.length) { const k = i++; out[k] = await fn(items[k]); }
+  }));
   return out;
 }
 
-// ── ยังไม่พร้อมใต้ v2 (รอ doc Fab / ยังไม่ถอด endpoint) ────────────────────────
-async function readData() {
-  throw new Error('aquadat2: readData (REST read) ยังไม่พร้อม — รอ API doc จาก Fab; โปรดใช้ AQUADAT_API=v1 สำหรับการอ่าน');
-}
-async function writeRemark() {
-  throw new Error('aquadat2: writeRemark endpoint ยังไม่ถูกถอดใน handoff (ถอดเฉพาะอ่าน remark) — ยังใช้ไม่ได้ใต้ v2');
+async function readData({ token, plant_id, stationtype_code, begin_dt, end_dt, format = 'json' }) {
+  const plantId = Number(plant_id);
+  const types = String(stationtype_code || '').split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
+  if (!plantId || !types.length) throw new Error('aquadat2 readData: ต้องระบุ plant_id และ stationtype_code');
+  const begin = ceDate(begin_dt), end = ceDate(end_dt || begin_dt);
+  const days = daysBetween(begin, end);
+
+  // 2.1 สถานีของโรงงาน
+  const stations = await cached(`st:${plantId}`, () => post(token, '/api/Mis/PMisStationList', { plantIds: [plantId] }));
+  // 2.2 pattern ของแต่ละสถานี — เลือก transType ตรง แล้วตัด pattern สูตรคำนวณที่ซ้ำ (ดู selectPatterns)
+  const perStation = await pool(stations || [], READ_CONCURRENCY, s =>
+    cached(`pt:${s.stationId}`, () => post(token, '/api/Trans/PTransRemPatternList', { stationId: s.stationId, patternId: 0 })));
+  const patterns = perStation.flatMap(list => selectPatterns(list, types));
+  dbg(`readData plant=${plantId} types=${types.join(',')} ${begin}..${end}: stations=${(stations || []).length} patterns=${patterns.length} [${patterns.map(p => p.patternId).join(',')}] calls=${patterns.length * days.length}`);
+
+  // 2.3 ค่ารายชั่วโมง ทีละ pattern × วัน
+  const jobs = [];
+  for (const day of days) for (const p of patterns) jobs.push({ day, p });
+  const results = await pool(jobs, READ_CONCURRENCY, async ({ day, p }) => {
+    const d = await post(token, '/api/Trans/PTransGetNestedheadersPattern', {
+      patternId: String(p.patternId), transDate: day, dayshiftId: '0', shapeId: '', includeDatasPattern: true,
+    });
+    return flattenPattern(d, day, String(p.transType).toUpperCase(), plantId);
+  });
+
+  // configparam เดียวกันอาจอยู่หลาย pattern → ตัดซ้ำด้วย (วัน, _id, _time)
+  // ค่าจาก pattern ปกติชนะ pattern isFormula (patterns เรียงปกติก่อน → เก็บตัวแรกที่เจอ)
+  const seen = new Map();
+  for (const r of results.flat()) { const k = `${r.trans_dtm}|${r.configparam_id}|${r.trans_time}`; if (!seen.has(k)) seen.set(k, r); }
+  const rows = [...seen.values()].sort((a, b) =>
+    a.trans_dtm.localeCompare(b.trans_dtm) || a.configparam_id - b.configparam_id || a.trans_time.localeCompare(b.trans_time));
+
+  dbg(`readData → ${rows.length} แถว (ก่อนตัดซ้ำ ${results.flat().length})`);
+  if (format === 'csv') {
+    const cols = ['trans_type', 'configparam_id', 'plant_id', 'trans_dtm', 'trans_time', 'trans_value'];
+    return [cols.join(','), ...rows.map(r => cols.map(c => r[c]).join(','))].join('\n');
+  }
+  return rows;
 }
 
-module.exports = { login, writeData, readData, readRemarks, writeRemark, fetchUserProfile, V2_BASE };
+// ── writeData (PTransJsonUpdate) ─────────────────────────────────────────────
+// date = ค.ศ. ISO "yyyy-MM-ddTHH:mm:ss" (ส่วนเวลาไม่ใช้ระบุช่อง — ช่องระบุด้วย time)
+// ไม่ใส่ trans_time ลงใน date: "24:00" จะกลายเป็น ISO ที่ไม่ถูกต้อง
+function toIsoDate(r) {
+  const d = String(r.trans_dtm || r.date || '').trim();
+  return `${ceDate(d)}T00:00:00`;
+}
+function toItem(r) {
+  return {
+    date: toIsoDate(r),
+    time: String(r.trans_time ?? r.time ?? '').slice(0, 5),
+    value: String(r.trans_value ?? r.value ?? ''),
+    configparam_id: Number(r.configparam_id),
+    trans_type: String(r.trans_type ?? '').toLowerCase(),   // SOP: ตัวพิมพ์เล็ก
+    flag_value: '0',
+  };
+}
+
+async function writeData(token, records) {
+  const transUpdateItems = records.map(toItem);
+  for (const it of transUpdateItems) {
+    if (!Number.isFinite(it.configparam_id) || !/^\d{2}:\d{2}$/.test(it.time) || !it.trans_type) {
+      throw new Error(`aquadat2 write: item ไม่ครบ ${JSON.stringify(it)}`);
+    }
+  }
+  const d = await post(token, '/api/Trans/PTransJsonUpdate', { transUpdateItems, apiPlantId: 0 });
+  // สำเร็จเมื่อ success == true และ data.statusCode == "C"
+  dbg(`writeData ${transUpdateItems.length} item → statusCode=${d?.statusCode} "${d?.statusMessage || ''}" returnId=${d?.returnId}`);
+  if (!d || d.statusCode !== 'C') throw new Error(`aquadat2 write: statusCode=${d?.statusCode} ${d?.statusMessage || ''}`.trim());
+  return { return_status: true, return_message: d.statusMessage || 'ok', returnId: d.returnId, statusCode: d.statusCode };
+}
+
+// ── readRemarks (PREM0101TransRemarkList) ────────────────────────────────────
+// caller ส่ง begin_dt/end_dt เป็น yyyyMMdd (แบบ v1) → แปลงเป็น ISO ค.ศ.; end = ท้ายวัน
+async function readRemarks(token, { plant_id, station_id = 0, begin_dt, end_dt }) {
+  const from = ceDate(begin_dt), to = ceDate(end_dt || begin_dt);
+  const out = [];
+  let page = 1, totalPage = 1;
+  do {
+    const j = await post(token, '/api/REM/PREM0101TransRemarkList', {
+      gridCriteria: { pageSize: 100, page, sortBy: '', sortDir: '', totalItems: 0, totalPage: 0 },
+      transRemarkId: 0, userId: '', plantId: Number(plant_id), stationId: Number(station_id) || 0,
+      transRemarkDate: `${from}T00:00:00`, transRemarkDateEnd: `${to}T23:59:59`, remarkType: '', keyword: '',
+    }, { envelope: 'raw' });   // ข้อมูลอยู่ใน items[] (ไม่ใช่ data)
+    for (const it of j.items || []) {
+      out.push({
+        trans_remark_id: it.transRemarkId,
+        plant_id: it.plantId,
+        station_id: it.stationId,
+        station_name_th: it.stationNameTh,
+        trans_type: it.transType,
+        trans_remark_date: mdyToIso(it.transRemarkDate),
+        description: it.description,
+        created_user: it.createdUser,
+        created_dtm: mdyToIso(it.createdDtm),
+        updated_dtm: mdyToIso(it.updatedDtm),
+      });
+    }
+    totalPage = Number(j.gridCriteria?.totalPage) || 1;
+    page += 1;
+  } while (page <= totalPage && page <= 50);
+  dbg(`readRemarks plant=${plant_id} station=${station_id} ${from}..${to} → ${out.length} รายการ`);
+  return out;
+}
+
+// ── diagnose (debug) — ดู pattern ทั้งหมดของโรงงาน (รวม formula) และหา configparam ที่ต้องการว่าอยู่ pattern ไหน
+// อ่านอย่างเดียว ใช้ตอบคำถาม "ทำไม configparam X ไม่มาใน readData"
+async function diagnose(token, { plant_id, date, configparam_ids = [] }) {
+  const plantId = Number(plant_id), day = ceDate(date);
+  const want = new Set(configparam_ids.map(Number));
+  const stations = await post(token, '/api/Mis/PMisStationList', { plantIds: [plantId] });
+  const out = { plant_id: plantId, date: day, stations: [], found: {} };
+  for (const s of stations || []) {
+    const ps = await post(token, '/api/Trans/PTransRemPatternList', { stationId: s.stationId, patternId: 0 });
+    const st = { stationId: s.stationId, name: s.stationNameTh, patterns: [] };
+    for (const p of ps || []) {
+      const info = { patternId: p.patternId, name: p.patternName, transType: p.transType, isFormula: !!p.isFormula };
+      if (want.size) {
+        const d = await post(token, '/api/Trans/PTransGetNestedheadersPattern', {
+          patternId: String(p.patternId), transDate: day, dayshiftId: '0', shapeId: '', includeDatasPattern: true,
+        });
+        // นับทุก cell รวม yesterday/ค่าว่าง เพื่อแยก "ไม่อยู่ pattern" กับ "อยู่แต่ไม่มีค่า"
+        for (const blk of d || []) for (const dp of blk?.datasPattern || []) for (const row of parseVarData(dp?.varData)) for (const c of row || []) {
+          if (!c || c._id == null || !want.has(Number(c._id))) continue;
+          const f = (out.found[c._id] ||= { patterns: new Set(), withValue: 0, empty: 0, yesterday: 0, sample: [] });
+          f.patterns.add(`${s.stationId}/${p.patternId}${p.isFormula ? '(F)' : ''} ${p.transType}`);
+          if (String(c.className || '').toLowerCase() === 'yesterday') f.yesterday++;
+          else if (c.value == null || String(c.value).trim() === '') f.empty++;
+          else { f.withValue++; if (f.sample.length < 3) f.sample.push(`${c._time}=${c.value}`); }
+        }
+      }
+      st.patterns.push(info);
+    }
+    out.stations.push(st);
+  }
+  for (const k of Object.keys(out.found)) out.found[k].patterns = [...out.found[k].patterns];
+  out.not_found = [...want].filter(i => !out.found[i]);
+  dbg(`diagnose plant=${plantId} ${day}: found=${Object.keys(out.found).length} not_found=[${out.not_found}]`);
+  return out;
+}
+
+async function writeRemark() {
+  throw new Error('aquadat2: การเขียนหมายเหตุยังไม่อยู่ใน SOP (มีเฉพาะอ่าน PREM0101TransRemarkList) — ยังใช้ไม่ได้ใต้ v2');
+}
+
+module.exports = {
+  login, refresh, writeData, readData, diagnose, readRemarks, writeRemark, fetchUserProfile, V2_BASE,
+  // ส่วนภายใน export ไว้ให้ test
+  _internal: { selectPatterns, ceDate, daysBetween, mdyToIso, parseVarData, flattenPattern, toItem, qualifyUser, parseLoginForm, parseSamlResponse, extractOneTimeToken, metaCache },
+  __setFetch,
+};
