@@ -1,6 +1,7 @@
 {
   "plant": "MS",
   "station": "QWS",
+  "v2": {"_note": "AquaDAT 2 สถานีวิเคราะห์คุณภาพน้ำ stationId 20 — pattern ที่ถือ cfg ของหน้า Sci บันทึก (track 25 พ.ย. 2569): 549 Test 2 HR., 551 Test Alg, 556 Test 4 HR., 557 Jar Test PAC, 558 Jar Test Alum, 559 BACTERIA/VISUAL, 561 ION · ไม่พบใน v2: 894-899 (Incoming ท่าม่วง/บางเลน), 1051/1060 (Langelier), 4345 (TW1.Temp) · 4334 = RW.TSS ถูกต้อง (ผู้ใช้ยืนยัน 26 พ.ย.; v2 วางไว้ใน pattern ยอดคลอรีน CHEM1 346/113) · การอ่านด้วย pattern_ids เป็นวิธีชั่วคราว (ผิดหลัก: cfg แยกจาก pattern/เวลา) รอ API doc จาก feb", "station_id": 20, "pattern_ids": [549, 551, 556, 557, 558, 559, 561]},
   "groups": [
     {
       "key": "raw",

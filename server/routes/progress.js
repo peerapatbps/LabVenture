@@ -1,6 +1,9 @@
 const express = require('express');
 const router = express.Router();
 const { readData } = require('../services/aquadat');
+const { aqToken, currentApi } = require('../services/aqSession');
+// snapshot ของ persona ปัจจุบัน: v1 = aquadat_snapshots (เดิม), v2 = aquadat2_snapshots
+const SNAP = () => (currentApi() === 'v2' ? 'aquadat2_snapshots' : 'aquadat_snapshots');
 const fs = require('fs');
 const path = require('path');
 const { getDb } = require('../services/db');
@@ -10,7 +13,7 @@ const NODES_PATH  = path.join(__dirname, '..', 'config', 'nodes.json');
 const AQUADAT_CONFIGS_PATH = path.join(__dirname, '..', 'config', 'aquadat_configs.json');
 
 function requireAuth(req, res, next) {
-  if (!req.cookies?.aquadat_token) return res.status(401).json({ error: 'Not authenticated' });
+  if (!aqToken(req)) return res.status(401).json({ error: 'Not authenticated' });
   next();
 }
 
@@ -127,7 +130,7 @@ function buildConfigMetaMap() {
 // Fetch AquaDAT data for a date → upsert into aquadat_snapshots
 // For today: also fill gaps in node_records (case 3.3)
 router.get('/init', requireAuth, async (req, res) => {
-  const token = req.cookies.aquadat_token;
+  const token = aqToken(req);
   const date = req.query.date || thaiDateStr();
   const config = getConfig();
 
@@ -179,7 +182,7 @@ router.get('/init', requireAuth, async (req, res) => {
       time = 'daily';
     }
     db.run(
-      `INSERT OR REPLACE INTO aquadat_snapshots (param_key, trans_dtm, trans_time, trans_value, fetched_at)
+      `INSERT OR REPLACE INTO ${SNAP()} (param_key, trans_dtm, trans_time, trans_value, fetched_at)
        VALUES (?, ?, ?, ?, ?)`,
       [meta.param_key, date, time, String(row.trans_value ?? ''), now]
     );
@@ -188,7 +191,7 @@ router.get('/init', requireAuth, async (req, res) => {
 
   // Fill gaps in node_records from snapshots for any date (INSERT OR IGNORE = don't overwrite user entries)
   const snapshots = db.all(
-    `SELECT param_key, trans_time, trans_value FROM aquadat_snapshots WHERE trans_dtm = ?`,
+    `SELECT param_key, trans_time, trans_value FROM ${SNAP()} WHERE trans_dtm = ?`,
     [date]
   );
   for (const snap of snapshots) {
@@ -219,7 +222,7 @@ router.get('/snapshots', requireAuth, (req, res) => {
   if (!date) return res.status(400).json({ error: 'date required' });
   const db = getDb();
   const rows = db.all(
-    `SELECT param_key, trans_time, trans_value FROM aquadat_snapshots WHERE trans_dtm = ?`,
+    `SELECT param_key, trans_time, trans_value FROM ${SNAP()} WHERE trans_dtm = ?`,
     [date]
   );
   const map = {};
@@ -253,7 +256,7 @@ function getExpectedSlots(frequency) {
 
 // Compute completion for today
 router.get('/today', async (req, res) => {
-  const token = req.cookies?.aquadat_token;
+  const token = aqToken(req);
   if (!token) return res.status(401).json({ error: 'Not authenticated' });
 
   const config = getConfig();
@@ -325,7 +328,7 @@ router.get('/today', async (req, res) => {
 
 // Node-based progress: reads node_records (local SQLite) + nodes.json
 router.get('/nodes-today', (req, res) => {
-  if (!req.cookies?.aquadat_token) return res.status(401).json({ error: 'Not authenticated' });
+  if (!aqToken(req)) return res.status(401).json({ error: 'Not authenticated' });
 
   const today = req.query.date || thaiDateStr();
   const thaiNowDate = new Date(Date.now() + 7 * 60 * 60 * 1000);
@@ -336,7 +339,7 @@ router.get('/nodes-today', (req, res) => {
   // Load snapshot map for this date
   const db0 = getDb();
   const snapRows = db0.all(
-    `SELECT param_key, trans_time, trans_value FROM aquadat_snapshots WHERE trans_dtm = ?`,
+    `SELECT param_key, trans_time, trans_value FROM ${SNAP()} WHERE trans_dtm = ?`,
     [today]
   );
   const snapshotMap = {};
@@ -427,7 +430,7 @@ router.get('/nodes-today', (req, res) => {
 // Returns last 6 values per param_key up to current Thai time.
 // Source priority: node_records overrides aquadat_snapshots (user edits win).
 router.get('/trend', (req, res) => {
-  if (!req.cookies?.aquadat_token) return res.status(401).json({ error: 'Not authenticated' });
+  if (!aqToken(req)) return res.status(401).json({ error: 'Not authenticated' });
   const date = req.query.date || thaiDateStr();
   const paramKeys = (req.query.param_keys || '').split(',').map(s => s.trim()).filter(Boolean);
   if (!paramKeys.length) return res.status(400).json({ error: 'param_keys required' });
@@ -463,7 +466,7 @@ router.get('/trend', (req, res) => {
   for (const pk of paramKeys) {
     // Load aquadat_snapshots (base layer)
     const snapRows = db.all(
-      `SELECT trans_dtm, trans_time, trans_value FROM aquadat_snapshots
+      `SELECT trans_dtm, trans_time, trans_value FROM ${SNAP()}
        WHERE param_key = ? AND trans_dtm IN (${dates.map(() => '?').join(',')})
          AND trans_time != 'daily' AND trans_time != 'weekly'`,
       [pk, ...dates]

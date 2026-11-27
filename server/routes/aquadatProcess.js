@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const CONFIGS = require('../config/aquadat_configs.json');
 const { getDb, persist, nowTH } = require('../services/db');
+const aquadat2 = require('../services/aquadat2');
 
 const NODES_PATH = path.join(__dirname, '..', 'config', 'nodes.json');
 const SLOTS_2H = ['01:00','03:00','05:00','07:00','09:00','11:00','13:00','15:00','17:00','19:00','21:00','23:00'];
@@ -138,9 +139,10 @@ function parseCsv(text) {
 }
 
 // Middleware: require auth token
+// process server (BellBeast) ใช้ token ของ AquaDAT 1 เท่านั้น — ไม่ขึ้นกับ persona
 function requireToken(req, res, next) {
-  const token = req.cookies?.aquadat_token;
-  if (!token) return res.status(401).json({ error: 'Not authenticated' });
+  const token = req.aq?.tokens?.v1 || null;
+  if (!token) return res.status(401).json({ error: req.aq?.tokens?.v2 ? 'ฟังก์ชันนี้ใช้ AquaDAT 1 — กรุณา login AquaDAT 1' : 'Not authenticated' });
   req.aquadatToken = token;
 
   // Extract sub from JWT for user field
@@ -260,7 +262,29 @@ function buildConfigMap() {
 // POST /api/aquadat/sync
 // Fetches data from process API and writes non-zero values to node_records
 // Body (all optional): { date, group, configIDs }
-router.post('/sync', requireToken, async (req, res) => {
+// AquaDAT 2: อ่าน pattern ของสถานีวิเคราะห์คุณภาพน้ำ (aquadat_configs.json → v2.pattern_ids) แล้วแปลงเป็นรูปเดียวกับ parseCsv
+// ({ columns:[{configID}], rows:[{date,time,values:{configID:val|null}}] }) → ใช้ขั้นบันทึก node_records ชุดเดิม
+async function readV2AsCsvShape(token, date, configs) {
+  const ids = configs.map(c => String(c.configID));
+  const want = new Set(ids);
+  const hist = await aquadat2.readPatternsHistory(token, CONFIGS.v2?.pattern_ids || [], date);   // { cfg: { 'HH:mm': value } }
+  const byTime = {};
+  for (const [cid, slots] of Object.entries(hist)) {
+    if (!want.has(cid)) continue;
+    for (const [t, v] of Object.entries(slots)) (byTime[t] ||= {})[cid] = isNaN(v) ? v : parseFloat(v);
+  }
+  const rows = Object.keys(byTime).sort().map(t => ({
+    date, time: t, dateTime: `${date} ${t}`,
+    values: Object.fromEntries(ids.map(id => [id, byTime[t][id] ?? null])),
+  }));
+  return { columns: ids.map(id => ({ configID: id })), rows };
+}
+
+// sync ตามโหมดที่แสดงผล: v1 = process server (BellBeast) ด้วย token AquaDAT 1, v2 = AquaDAT 2 โดยตรง
+router.post('/sync', async (req, res, next) => {
+  if (req.aq?.persona === 'v2' && req.aq.tokens?.v2) return syncV2(req, res);
+  return requireToken(req, res, next);
+}, async (req, res) => {
   const date = req.body.date || new Date(Date.now() + 7*60*60*1000).toISOString().split('T')[0];
   const groupKey = req.body.group || null;
 
@@ -308,6 +332,31 @@ router.post('/sync', requireToken, async (req, res) => {
   }
 
   const { columns, rows } = parseCsv(csvText);
+  const { inserted, skipped } = ingestRows(date, columns, rows);
+  console.log(`[aquadat/sync] inserted=${inserted} skipped=${skipped}`);
+  res.json({ ok: true, date, source: 'aquadat1', configsFetched: configs.length, inserted, skipped });
+});
+
+async function syncV2(req, res) {
+  const date = req.body.date || new Date(Date.now() + 7*60*60*1000).toISOString().split('T')[0];
+  const configs = Array.isArray(req.body.configIDs) && req.body.configIDs.length > 0
+    ? req.body.configIDs.map(id => ({ configID: String(id) }))
+    : getConfigIDs(req.body.group || null);
+  if (configs.length === 0) return res.status(400).json({ error: 'No configIDs found' });
+  console.log(`[aquadat/sync v2] date=${date} configs=${configs.length} patterns=[${CONFIGS.v2?.pattern_ids || []}]`);
+  let shaped;
+  try {
+    shaped = await readV2AsCsvShape(req.aq.tokens.v2, date, configs);
+  } catch (err) {
+    return res.status(502).json({ error: 'AquaDAT 2: ' + err.message });
+  }
+  const { inserted, skipped } = ingestRows(date, shaped.columns, shaped.rows, 'aquadat2_records');
+  console.log(`[aquadat/sync v2] inserted=${inserted} skipped=${skipped}`);
+  res.json({ ok: true, date, source: 'aquadat2', configsFetched: configs.length, inserted, skipped });
+}
+
+// แถวค่า (CSV ของ process server หรือ AquaDAT 2 ที่แปลงรูปแล้ว) → node_records (v1) หรือ aquadat2_records (v2) · ค่า null/0 ข้าม
+function ingestRows(date, columns, rows, table = 'node_records') {
   const configMap = buildConfigMap();
   const db = getDb();
   const recordedAt = nowTH();
@@ -341,7 +390,7 @@ router.post('/sync', requireToken, async (req, res) => {
       }
 
       db.run(
-        `INSERT OR REPLACE INTO node_records (param_key, trans_dtm, trans_time, trans_value, recorded_at)
+        `INSERT OR REPLACE INTO ${table} (param_key, trans_dtm, trans_time, trans_value, recorded_at)
          VALUES (?, ?, ?, ?, ?)`,
         [meta.paramKey, date, transTime, String(val), recordedAt]
       );
@@ -350,9 +399,8 @@ router.post('/sync', requireToken, async (req, res) => {
   }
 
   persist();
-  console.log(`[aquadat/sync] inserted=${inserted} skipped=${skipped}`);
-  res.json({ ok: true, date, configsFetched: configs.length, inserted, skipped });
-});
+  return { inserted, skipped };
+}
 
 // GET /api/aquadat/configs — return config file for client use
 router.get('/configs', (req, res) => {

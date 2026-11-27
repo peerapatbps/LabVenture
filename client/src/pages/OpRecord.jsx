@@ -2,6 +2,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { GridLayout } from 'react-grid-layout';
 import { get, post, patch, del, BASE } from '../api.js';
+import { personaHeaders, usePersona } from '../persona.js';
 import { isSuperadmin } from '../config/pageAccess.js';
 import { initRefDate, setRefDate, confirmNonToday, isToday, fmtThaiDate, todayThai } from '../utils/refDate.js';
 import DateSyncBar from '../components/DateSyncBar.jsx';
@@ -1114,7 +1115,7 @@ function RecordingTable({ topic, history, allHistory, dirtyValues, onCellChange,
 
 // ── Submission panel (separate module from recording table) ──────────────────
 
-function SubmissionPanel({ stationDef, dirtyValues, submitStatus, onSubmitTopic, canRecord }) {
+function SubmissionPanel({ stationDef, dirtyValues, submitStatus, submitWarn = {}, onSubmitTopic, canRecord }) {
   const topics = stationDef?.topics ?? [];
 
   // Collect only topics that have at least one dirty non-empty cell
@@ -1138,9 +1139,11 @@ function SubmissionPanel({ stationDef, dirtyValues, submitStatus, onSubmitTopic,
             key={t.topic}
             onClick={() => onSubmitTopic(t.topic)}
             disabled={!canRecord || st === 'sending'}
+            title={st === 'partial' ? `ส่งได้บางระบบ — ${submitWarn[t.topic] || ''}` : undefined}
             className={[
               'flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-all',
               st === 'success' ? 'bg-green-50 text-green-700 border-green-300' :
+              st === 'partial' ? 'bg-amber-50 text-amber-700 border-amber-300' :
               st === 'error'   ? 'bg-red-50 text-red-700 border-red-300' :
               st === 'sending' ? 'bg-earth-DEFAULT text-earth-ink3 border-earth-border cursor-wait' :
               tc.tag + ' border-transparent hover:shadow-sm',
@@ -1150,9 +1153,9 @@ function SubmissionPanel({ stationDef, dirtyValues, submitStatus, onSubmitTopic,
               <svg className="w-3 h-3 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                 <circle cx="12" cy="12" r="10" strokeOpacity="0.25" /><path d="M12 2a10 10 0 0 1 10 10" />
               </svg>
-            ) : st === 'success' ? '✓' : st === 'error' ? '✕' : null}
+            ) : st === 'success' ? '✓' : st === 'partial' ? '⚠' : st === 'error' ? '✕' : null}
             {t.topic}
-            {st !== 'success' && <span className="opacity-60">({cellCount})</span>}
+            {st !== 'success' && st !== 'partial' && <span className="opacity-60">({cellCount})</span>}
           </button>
         );
       })}
@@ -2077,7 +2080,7 @@ function DailyReportTab({ selectedDate, stage }) {
   async function runStream(url, onDone) {
     setQuerying(true);
     try {
-      const resp = await fetch(url, { credentials: 'include', headers: { Accept: 'text/event-stream' } });
+      const resp = await fetch(url, { credentials: 'include', headers: { Accept: 'text/event-stream', ...personaHeaders() } });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const reader = resp.body.getReader();
       const dec = new TextDecoder();
@@ -2972,6 +2975,7 @@ export default function OpRecord() {
   const hadNonNormalStageRef = useRef(false);
   const [dirtyValues, setDirtyValues]     = useState({});
   const [submitStatus, setSubmitStatus]   = useState({});
+  const [submitWarn, setSubmitWarn]       = useState({});   // topic → ข้อความระบบที่ส่งไม่สำเร็จ
   const [pendingStationSwitch, setPendingStationSwitch] = useState(null);
   const [widgets, setWidgets]                   = useState([]);
   const [widgetLayout, setWidgetLayout]         = useState([]);
@@ -3057,11 +3061,14 @@ export default function OpRecord() {
     return () => clearInterval(id);
   }, [selectedDate, today]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Reset history when station or date changes; show loading immediately so there's no blank flash
+  // ระบบ AquaDAT ที่แสดงผล — เปลี่ยนโหมดแล้วค่าในตารางต้องมาจากระบบใหม่ (pattern ของ v1/v2 ต่างกัน)
+  const persona = usePersona();
+
+  // Reset history when station, date or AquaDAT mode changes; show loading immediately so there's no blank flash
   useEffect(() => {
     setHistory({});
     setHistoryLoading(true);
-  }, [activeStation, selectedDate]);
+  }, [activeStation, selectedDate, persona]);
 
   // Always re-fetch when switching topics — data may have changed from other sources
   useEffect(() => {
@@ -3078,8 +3085,8 @@ export default function OpRecord() {
       })
       .catch(e => { if (e?.name !== 'AbortError') console.warn('[history]', activeStation, activeTopic, e.message); })
       .finally(() => { if (!controller.signal.aborted) setHistoryLoading(false); });
-    return () => controller.abort();
-  }, [activeStation, activeTopic, selectedDate]);
+    return () => controller.abort();   // สลับโหมด/สถานีกลางทาง → ทิ้งผลของโหมดเก่า
+  }, [activeStation, activeTopic, selectedDate, persona]);
 
 
   useEffect(() => {
@@ -3192,7 +3199,10 @@ export default function OpRecord() {
     if (!confirmNonToday(selectedDate)) return;
     setSubmitStatus(prev => ({ ...prev, [topicName]: 'sending' }));
     try {
-      await post('/api/operator/record', { records, station_id: activeStation });
+      const resp = await post('/api/operator/record', { records, station_id: activeStation });
+      // ส่งได้บางระบบ (เช่น AquaDAT 1 ✓ / AquaDAT 2 ✕) → แสดง ⚠ (ข้อความบอกเองว่าเข้าคิว v1 / ไม่ส่งซ้ำ v2)
+      const partial = resp?.warning ? resp.warning : null;
+      if (partial) console.warn('[op-record] partial write:', partial);
       // Merge submitted records into history (source of truth)
       setHistory(prev => {
         const next = { ...prev };
@@ -3201,7 +3211,8 @@ export default function OpRecord() {
       });
       // Clear dirty for this topic — table will read from history now
       setDirtyValues(prev => { const n = { ...prev }; delete n[topicName]; return n; });
-      setSubmitStatus(prev => ({ ...prev, [topicName]: 'success' }));
+      setSubmitStatus(prev => ({ ...prev, [topicName]: partial ? 'partial' : 'success' }));
+      if (partial) setSubmitWarn(prev => ({ ...prev, [topicName]: partial }));
       setTimeout(() => setSubmitStatus(prev => { const n = { ...prev }; delete n[topicName]; return n; }), 3000);
     } catch (e) {
       console.error('Submit failed', e);
@@ -3554,6 +3565,7 @@ export default function OpRecord() {
           stationDef={stationDef}
           dirtyValues={dirtyValues}
           submitStatus={submitStatus}
+          submitWarn={submitWarn}
           onSubmitTopic={handleSubmitTopic}
           canRecord={canRecord}
         />
@@ -3576,7 +3588,7 @@ export default function OpRecord() {
 async function apiPut(url, body) {
   const BASE = import.meta.env.PROD ? '/labventure' : '';
   const res  = await fetch(`${BASE}${url}`, {
-    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    method: 'PUT', headers: { 'Content-Type': 'application/json', ...personaHeaders() },
     credentials: 'include', body: JSON.stringify(body),
   });
   if (!res.ok) throw new Error(`PUT ${url} → ${res.status}`);

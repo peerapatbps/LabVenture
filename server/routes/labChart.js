@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const { aqToken } = require('../services/aqSession');
 const fs = require('fs');
 const path = require('path');
 
@@ -45,7 +46,7 @@ function transformPoints(points) {
 // Returns: { cards: [ [{slot, value}], [{slot, value}], [{slot, value}], [{slot, value}] ] }
 //          cards[0..3] maps to the 4 chart cards; rw_turbid fills only cards[0]
 router.post('/chart', async (req, res) => {
-  if (!req.cookies?.aquadat_token) return res.status(401).json({ error: 'Not authenticated' });
+  if (!aqToken(req)) return res.status(401).json({ error: 'Not authenticated' });
 
   const filterKey = req.body?.filter || 'cw_turbid';
   const isRwTurbid = filterKey === 'rw_turbid';

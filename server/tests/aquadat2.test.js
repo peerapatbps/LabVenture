@@ -165,6 +165,13 @@ test('selectPatterns: ข้ามเฉพาะ "(Formula)" ที่มีค
   assert.deepEqual(selectPatterns(cds, ['CDS']).map(p => p.patternId), [6, 354]);
 });
 
+test('selectPatterns: transType ว่าง → ใช้ประเภทของสถานี (QWS stationId 20 จาก aquadat2 จริง)', () => {
+  const { selectPatterns } = aq2._internal;
+  const qws = [{ patternId: 559, transType: '' }, { patternId: 561, transType: 'QWS' }, { patternId: 558, transType: '' }, { patternId: 556, transType: 'QWS' }];
+  assert.deepEqual(selectPatterns(qws, ['QWS']).map(p => [p.patternId, p.transType]), [[559, 'QWS'], [561, 'QWS'], [558, 'QWS'], [556, 'QWS']]);
+  assert.deepEqual(selectPatterns(qws, ['RWS']), []);
+});
+
 test('readData: ค่าซ้ำระหว่าง pattern ปกติกับ isFormula → ใช้ค่าจาก pattern ปกติ', async () => {
   metaCache.clear();
   mockFetch(({ path, body }) => {
@@ -188,6 +195,25 @@ test('readData: success=false ต้อง throw แม้ HTTP 200', async () =
 });
 
 // ── remark ─────────────────────────────────────────────────────────────────────
+test('readPatternsHistory: pattern ปกติชนะ (Formula), ข้าม =สูตร / yesterday, เติม cfg ที่มีแต่ใน (Formula)', async () => {
+  // แบบเดียวกับที่ track จาก aquadat2: 350 (Formula) มีช่อง '=...' + cfg 1,2 (flow) ; 6 (ปกติ) มีค่าคำนวณจริงแต่ไม่มี cfg 1,2
+  const T = v => ({ value: v, bgColor: 'time_series' });
+  const grid = rows => ({ data: [{ datasPattern: [{ varData: rows.map(r => JSON.stringify(r)).join(',') }] }], success: true, messageCode: 0 });
+  const calls = mockFetch(c => {
+    if (c.body.patternId === '6') return mkRes(200, grid([
+      [T('00:00'), { _id: 30, _time: '00:00', value: '9', className: 'yesterday' }],
+      [T('02:00'), { _id: 30, _time: '02:00', value: '12.5' }, { _id: 31, _time: '02:00', value: '40.1' }],
+    ]));
+    if (c.body.patternId === '350') return mkRes(200, grid([
+      [T('02:00'), { _id: 30, _time: '02:00', value: '99' }, { _id: 31, _time: '02:00', value: '=A1*B1' }, { _id: 1, _time: '02:00', value: '4200' }],
+    ]));
+    return mkRes(404, {});
+  });
+  const out = await aq2.readPatternsHistory('tok', [6, 350], '2569-11-25');
+  assert.deepEqual(calls.map(c => [c.body.patternId, c.body.transDate, c.body.includeDatasPattern]), [['6', '2026-11-25', true], ['350', '2026-11-25', true]]);
+  assert.deepEqual(out, { 30: { '02:00': '12.5' }, 31: { '02:00': '40.1' }, 1: { '02:00': '4200' } });
+});
+
 test('readRemarks: yyyyMMdd → ISO, อ่าน items[] ครบทุกหน้า, map snake_case', async () => {
   const calls = mockFetch(({ body }) => mkRes(200, {
     items: [{ transRemarkId: body.gridCriteria.page, transType: 'dps', transRemarkDate: '11/23/2026 22:22:00', plantId: 2, stationId: 19, stationNameTh: 'สูบจ่าย', description: 'a|b', createdUser: 'X', createdDtm: '11/23/2026 22:23:14', updatedDtm: '' }],

@@ -3,6 +3,7 @@ import { Outlet, NavLink, useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { get, post } from '../api.js';
 import TokenCountdown from './TokenCountdown.jsx';
+import PersonaSwitch from './PersonaSwitch.jsx';
 import { SidebarContext } from '../context/SidebarContext.jsx';
 import { allowedPagesFor, hasRole } from '../config/pageAccess.js';
 import { mhxViewUrl } from '../utils/mhxView.js';
@@ -77,7 +78,10 @@ export default function Layout() {
             >☰</button>
             {/* Logo mark */}
             <img src="/labventure/icon.png" alt="LabVenture" className="w-7 h-7 rounded-lg shrink-0 object-contain" />
-            <span className="font-bold text-base tracking-wide text-earth-ink">LabVenture</span>
+            <div className="flex flex-col items-start gap-0.5">
+              <span className="font-bold text-base tracking-wide text-earth-ink leading-tight">LabVenture</span>
+              <PersonaSwitch me={me} />
+            </div>
             <a
               href={mhxViewUrl()}
               title="กลับไปหน้า MHxView (BellBeast)"

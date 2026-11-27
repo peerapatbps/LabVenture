@@ -85,6 +85,31 @@ function initDb() {
     )
   `);
 
+  // ค่าจาก AquaDAT 2 ของหน้า Sci บันทึก (Sync โหมด v2 + ค่าที่บันทึกเข้า v2 สำเร็จ)
+  // node_records = ข้อมูลหลักของ LabVenture (รายงาน/Excel/CAR ใช้) ไม่ถูก Sync v2 เขียนทับ
+  db.run(`
+    CREATE TABLE IF NOT EXISTS aquadat2_records (
+      param_key   TEXT NOT NULL,
+      trans_dtm   TEXT NOT NULL,
+      trans_time  TEXT NOT NULL,
+      trans_value TEXT,
+      recorded_at TEXT NOT NULL,
+      PRIMARY KEY (param_key, trans_dtm, trans_time)
+    )
+  `);
+
+  // AquaDAT 2.0 snapshot — แยกจาก aquadat_snapshots (v1) ให้ persona v1/v2 แสดงผลไม่ปนกัน (routes/progress.js)
+  db.run(`
+    CREATE TABLE IF NOT EXISTS aquadat2_snapshots (
+      param_key   TEXT NOT NULL,
+      trans_dtm   TEXT NOT NULL,
+      trans_time  TEXT NOT NULL,
+      trans_value TEXT,
+      fetched_at  TEXT NOT NULL,
+      PRIMARY KEY (param_key, trans_dtm, trans_time)
+    )
+  `);
+
   // Migration: new CAR status code system + form fields
   const carCols = db.all('PRAGMA table_info(car_log)').map(c => c.name);
   const newCarCols = {
@@ -219,6 +244,13 @@ function initDb() {
       status       TEXT DEFAULT 'pending'
     )
   `);
+
+  // Migration: aquadat_queue.target — ระบบปลายทางของแถวคิว ('v1' = AquaDAT 1 เดิม, 'v2' = AquaDAT 2.0)
+  const aqqCols = db.all('PRAGMA table_info(aquadat_queue)').map(c => c.name);
+  if (!aqqCols.includes('target')) {
+    db.run("ALTER TABLE aquadat_queue ADD COLUMN target TEXT DEFAULT 'v1'");
+    db.run("UPDATE aquadat_queue SET target = 'v1' WHERE target IS NULL");
+  }
 
   // Excel write failure queue — mirrors aquadat_queue; payload is JSON array of node records
   db.run(`

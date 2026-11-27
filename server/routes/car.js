@@ -4,17 +4,17 @@ const { getDb, persist, nowTH } = require('../services/db');
 const { pushCarMessage } = require('../services/line');
 const { fetchUserProfile } = require('../services/aquadat');
 const { createCar, nextCarNumber } = require('../services/carCreate');
-const { isSuperadminIdentity } = require('../services/actor');
+const { isSuperadminIdentity, identityOf } = require('../services/actor');
 
 // ── attachCarUser middleware ───────────────────────────────────────────────
 async function attachCarUser(req, res, next) {
   try {
-    const token = req.cookies?.aquadat_token;
+    const { token, api } = identityOf(req);   // ตัวตน: v1 ก่อน ไม่มีค่อย v2
     if (!token) { req.carUser = null; return next(); }
     const parts = token.split('.');
     const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString());
     if (payload.exp < Date.now() / 1000) { req.carUser = null; return next(); }
-    const profile = await fetchUserProfile(token).catch(() => null);
+    const profile = await fetchUserProfile(token, { api }).catch(() => null);
     if (!profile?.name) { req.carUser = null; return next(); }
     const db = getDb();
     const entries = db.all('SELECT * FROM car_whitelist WHERE name = ?', [profile.name]);

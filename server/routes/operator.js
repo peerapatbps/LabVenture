@@ -4,7 +4,16 @@ const path = require('path');
 const fs = require('fs');
 const http = require('http');
 const { getDb, nowTH } = require('../services/db');
-const { writeData, graphqlLogin } = require('../services/aquadat');
+const { graphqlLogin } = require('../services/aquadat');
+const { aqToken, writeTargets } = require('../services/aqSession');
+const { writeAll, queueFailed } = require('../services/aqWrite');
+const { rememberToken } = require('../services/queueWorker');
+const aquadat2 = require('../services/aquadat2');
+
+// GraphQL pattern/proxy มีแค่ AquaDAT 1 → ใช้ได้เมื่อ persona = v1 (persona v2 ไม่แสดงข้อมูล v1 ปน)
+function v1GraphqlToken(req) {
+  return req.aq?.persona === 'v2' ? null : aqToken(req);
+}
 const fetch = require('node-fetch');
 
 const AQUADAT_PATTERNS = require('../config/aquadat_patterns.json');
@@ -435,7 +444,8 @@ async function fetchOnePattern(topic, pattern_id, date, dayshift_id, token, out)
   console.log(`[history/aquadat] ${topic} pattern ${pattern_id}: ${count} values`);
 }
 
-async function fetchAquadatHistory(station_id, topic_filter, date, token) {
+// api = 'v1' (GraphQL pattern_id) | 'v2' (AquaDAT 2: v2_pattern_ids ปกติก่อน (Formula))
+async function fetchAquadatHistory(station_id, topic_filter, date, token, api = 'v1') {
   const allPatterns = AQUADAT_PATTERNS.stations[station_id];
   if (!allPatterns || !token) return {};
 
@@ -448,6 +458,14 @@ async function fetchAquadatHistory(station_id, topic_filter, date, token) {
       )
     : allPatterns;
   if (!patterns.length) return {};
+
+  if (api === 'v2') {
+    // topic ซ้ำ pattern เดียวกัน (CHEM2 Chlorine 352/9 → v2 = 9 ทั้งคู่) → อ่านครั้งเดียว
+    const ids = [...new Set(patterns.flatMap(p => p.v2_pattern_ids || [p.pattern_id]))];
+    const out = await aquadat2.readPatternsHistory(token, ids, date);
+    console.log(`[history/aquadat2] ${station_id}${topic_filter ? '/' + topic_filter : ''} patterns [${ids}]: ${Object.values(out).reduce((n, m) => n + Object.keys(m).length, 0)} values`);
+    return out;
+  }
 
   const thHour = new Date(Date.now() + 7 * 3600 * 1000).getUTCHours();
   const dayshift_id = thHour < 8 ? 1 : thHour < 16 ? 2 : 3;
@@ -476,10 +494,10 @@ router.get('/history', async (req, res) => {
 
   if (stage === 1) {
     if (!date) return res.json({});
-    const token = req.cookies?.aquadat_token;
+    const token = aqToken(req);   // persona: v1 = GraphQL, v2 = AquaDAT 2 (v2_pattern_ids)
     if (!token) return res.json({});
     try {
-      const out = await fetchAquadatHistory(station_id, topic || null, date, token);
+      const out = await fetchAquadatHistory(station_id, topic || null, date, token, req.aq?.persona || 'v1');
       return res.json(out);
     } catch (e) {
       console.error('[history] aquadat fetch error:', e.message);
@@ -629,6 +647,7 @@ router.post('/record', async (req, res) => {
   if (!Array.isArray(records) || records.length === 0) {
     return res.status(400).json({ error: 'records array required' });
   }
+  for (const t of writeTargets(req)) rememberToken(t.token, t.api);   // ให้ queueWorker retry คิวของ OP ได้ (เหมือน /api/write/nodes)
 
   const stage = getStage();
 
@@ -640,36 +659,34 @@ router.post('/record', async (req, res) => {
   }
 
   if (stage === 0) {
-    try {
-      const result = await forwardToUroboros(records, station_id);
-      return res.json({ ...result, stage, routed_to: 'uroboros' });
-    } catch (err) {
-      console.error('[operator/record] forward to uroboros failed:', err.message);
-      return res.status(502).json({ error: 'ไม่สามารถบันทึกข้อมูล offline ได้', detail: err.message });
+    // AquaDAT 1 ออฟไลน์ → Uroboros (เหมือนเดิม) · AquaDAT 2 ที่ login อยู่ยังยิงตรงตาม cfg (ล้ม → ไม่เข้าคิว)
+    const [up, v2] = await Promise.all([
+      forwardToUroboros(records, station_id).then(result => ({ ok: true, result }), err => ({ ok: false, error: err.message })),
+      writeAll(req, records, { only: ['v2'] }),
+    ]);
+    queueFailed(v2, records);                                // v2 ล้ม → ไม่เข้าคิว (ทดสอบคู่ขนาน)
+    const systems = { ...v2.results };
+    if (!up.ok) console.error('[operator/record] forward to uroboros failed:', up.error);
+    if (!up.ok && !v2.any_ok) {
+      return res.status(502).json({ error: 'ไม่สามารถบันทึกข้อมูล offline ได้', detail: up.error, systems });
     }
+    const warning = [!up.ok && `Uroboros (AquaDAT 1 offline): ${up.error}`, v2.error].filter(Boolean).join(' · ') || undefined;
+    return res.json({ ...(up.result || {}), ok: true, stage, routed_to: 'uroboros', systems, warning });
   }
 
-  // Stage 1: write to Aquadat (bypass tokens route to Uroboros instead)
+  // Stage 1: write to every logged-in AquaDAT (1 และ/หรือ 2); มีแต่ bypass → Uroboros เหมือนเดิม
   try {
-    const token = req.cookies?.aquadat_token;
-    if (!token) return res.status(401).json({ error: 'Not authenticated' });
+    if (!aqToken(req)) return res.status(401).json({ error: 'Not authenticated' });
 
-    let isBypassToken = false;
-    try {
-      const parts = token.split('.');
-      if (parts.length === 3) {
-        const p = JSON.parse(Buffer.from(parts[1], 'base64url').toString());
-        isBypassToken = !!p.bypass;
-      }
-    } catch {}
-
-    if (isBypassToken) {
+    if (!writeTargets(req).length) {
       const result = await forwardToUroboros(records, station_id);
       return res.json({ ...result, stage, routed_to: 'uroboros' });
     }
 
-    await writeData(token, records);
-    return res.json({ ok: true, saved: records.length, station_id, stage, routed_to: 'aquadat' });
+    const out = await writeAll(req, records);
+    if (!out.any_ok) return res.status(502).json({ error: out.error, systems: out.results });
+    queueFailed(out, records);   // ส่งได้บางระบบ → v1 ที่ล้มเข้าคิว, v2 ที่ล้มไม่ส่งซ้ำ
+    return res.json({ ok: true, saved: records.length, station_id, stage, routed_to: 'aquadat', systems: out.results, warning: out.error });
   } catch (err) {
     console.error('[operator/record] aquadat write failed:', err.message);
     return res.status(502).json({ error: err.message });
@@ -683,8 +700,8 @@ router.get('/aquadat-read', async (req, res) => {
   if (!station || !trans_date || !dayshift_id)
     return res.status(400).json({ error: 'station, trans_date, dayshift_id required' });
 
-  const token = req.cookies?.aquadat_token;
-  if (!token) return res.status(401).json({ error: 'Not authenticated' });
+  const token = v1GraphqlToken(req);
+  if (!token) return res.status(req.aq?.persona === 'v2' ? 409 : 401).json({ error: req.aq?.persona === 'v2' ? 'มุมมองนี้ใช้ GraphQL ของ AquaDAT 1 — สลับ persona เป็น AquaDAT 1' : 'Not authenticated' });
 
   const topicPatterns = AQUADAT_PATTERNS.stations[station];
   if (!topicPatterns) return res.json({ topics: {} });
@@ -729,8 +746,8 @@ router.get('/patterns', (req, res) => {
 // POST /api/operator/graphql-proxy — forward GraphQL query to Aquadat with auth token from cookie
 // Body: standard GraphQL payload { variables, query }
 router.post('/graphql-proxy', async (req, res) => {
-  const token = req.cookies?.aquadat_token;
-  if (!token) return res.status(401).json({ error: 'Not authenticated' });
+  const token = v1GraphqlToken(req);
+  if (!token) return res.status(req.aq?.persona === 'v2' ? 409 : 401).json({ error: req.aq?.persona === 'v2' ? 'GraphQL มีเฉพาะ AquaDAT 1 — สลับ persona เป็น AquaDAT 1' : 'Not authenticated' });
   try {
     const r = await fetch(GRAPHQL_URL, {
       method: 'POST',

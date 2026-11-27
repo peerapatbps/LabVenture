@@ -1,6 +1,7 @@
 ﻿import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { get, post } from '../api.js';
+import { personaHeaders } from '../persona.js';
 import { Link, useNavigate } from 'react-router-dom';
 import { getRefDate, setRefDate } from '../utils/refDate.js';
 import DateSyncBar from '../components/DateSyncBar.jsx';
@@ -386,7 +387,7 @@ function MiniChartsSection() {
   const { data, isLoading } = useQuery({
     queryKey: ['lab-chart', activeFilter],
     queryFn: () => fetch(LAB_CHART_ENDPOINT, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'include',
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...personaHeaders() }, credentials: 'include',
       body: JSON.stringify({ filter: activeFilter }),
     }).then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); }),
     staleTime: CHART_REFRESH_MS,

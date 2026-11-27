@@ -5,7 +5,7 @@ const { getDb } = require('../services/db');
 const { fetchUserProfile } = require('../services/aquadat');
 const { syncWhitelist } = require('../services/ehr');
 
-const { isSuperadminIdentity, SUPERADMIN_NAME } = require('../services/actor');
+const { isSuperadminIdentity, identityOf, SUPERADMIN_NAME } = require('../services/actor');
 
 function isSuperadmin(entry) {
   return entry?.name === SUPERADMIN_NAME;
@@ -76,7 +76,7 @@ const BYPASS_ROLE_MAP = {
 };
 
 async function resolveCarUser(req) {
-  const token = req.cookies?.aquadat_token;
+  const { token, api } = identityOf(req);   // ตัวตน: v1 ก่อน ไม่มีค่อย v2
   if (!token) return null;
   const payload = decodeToken(token);
   if (!payload || payload.exp < Date.now() / 1000) return null;
@@ -87,7 +87,7 @@ async function resolveCarUser(req) {
     return { shift: null, position: payload.role, ...roleConfig };
   }
 
-  const profile = await fetchUserProfile(token).catch(() => null);
+  const profile = await fetchUserProfile(token, { api }).catch(() => null);
   if (!profile?.name) return null;
   const db = getDb();
   const entries = db.all('SELECT * FROM car_whitelist WHERE name = ?', [profile.name]);

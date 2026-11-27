@@ -1,7 +1,7 @@
 const http = require('http');
 
 const BELLBEAST_STAGE_URL = process.env.BELLBEAST_STAGE_URL || 'http://localhost:443/api/stage';
-const POLL_INTERVAL_MS = 30_000;
+const POLL_INTERVAL_MS = parseInt(process.env.STAGE_POLL_MS, 10) || 30_000;   // env ใช้แค่ใน E2E
 
 let _stage = 1;
 let _known = false; // true only when BellBeast's stage came from Aquadat.ping (not its "default" fallback / unreachable)

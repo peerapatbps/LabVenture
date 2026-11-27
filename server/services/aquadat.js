@@ -4,12 +4,13 @@ require('dotenv').config();
 const REST_BASE = process.env.AQUADAT_REST_BASE || 'http://aquadat.mwa.co.th:12007';
 const GRAPHQL_URL = process.env.AQUADAT_GRAPHQL_URL || 'https://aquadat.mwa.co.th/graphql';
 
-// ── สลับเวอร์ชัน AquaDAT ──────────────────────────────────────────────────────
-// AQUADAT_API=v2 → login/read/write/remark วิ่งผ่าน AquaDAT 2.0 (REST/JWT) ใน services/aquadat2.js
-// ตาม SOP_Aquadat2_Read_Write_Remark (24 พ.ย. 2569) — ค่าปริยาย v1 (ของเดิม) จนกว่าจะเปิดใช้ที่ไซต์
-// call site ทุกที่ require('./aquadat') เหมือนเดิม ไม่ต้องแก้: dispatcher ตรงนี้เลือก v1/v2 ให้เอง
-const USE_V2 = process.env.AQUADAT_API === 'v2';
-const v2 = USE_V2 ? require('./aquadat2') : null;
+// ── สลับเวอร์ชัน AquaDAT ต่อ request ──────────────────────────────────────────
+// v1 = AquaDAT เดิม (REST/GraphQL) · v2 = AquaDAT 2.0 (services/aquadat2.js, SOP 24 พ.ย. 2569)
+// เลือกระบบจาก opts.api ถ้าส่งมา ไม่งั้นใช้ persona ของ request ปัจจุบัน (services/aqSession.js)
+// → call site เดิม require('./aquadat') ไม่ต้องแก้; การเขียนหลายระบบส่ง api ชัดเจน (services/aqWrite.js)
+const v2 = require('./aquadat2');
+const { currentApi } = require('./aqSession');
+function isV2(api) { return (api || currentApi()) === 'v2'; }
 
 // Runtime test flag — toggled via /api/test/force-fail; never persisted
 let _forceFail = false;
@@ -18,7 +19,6 @@ function getForceFail() { return _forceFail; }
 
 // REST login → returns token string
 async function restLogin(username, password) {
-  if (USE_V2) return v2.login(username, password);   // v2: ADFS SAML (SOP บทที่ 2)
   const url = `${REST_BASE}/api/aquaDATService/Enroll`;
   const res = await fetch(url, {
     method: 'POST',
@@ -36,7 +36,6 @@ async function restLogin(username, password) {
 // GraphQL login → returns token string (for write/remarks)
 // SOP ภาคผนวก 3.1: inline logIn mutation, token returned as data.logIn directly
 async function graphqlLogin(username, password) {
-  if (USE_V2) return v2.login(username, password);   // v2: ไม่มี GraphQL login → ใช้ ADFS เดียวกัน
   const payload = {
     operationName: null,
     variables: {},
@@ -56,8 +55,8 @@ async function graphqlLogin(username, password) {
 }
 
 // Read production data via REST (Intranet only)
-async function readData({ token, plant_id, stationtype_code, begin_dt, end_dt, format = 'json' }) {
-  if (USE_V2) return v2.readData({ token, plant_id, stationtype_code, begin_dt, end_dt, format });  // v2: PMisStationList → PTransRemPatternList → PTransGetNestedheadersPattern
+async function readData({ token, plant_id, stationtype_code, begin_dt, end_dt, format = 'json', api }) {
+  if (isV2(api)) return v2.readData({ token, plant_id, stationtype_code, begin_dt, end_dt, format });  // v2: PMisStationList → PTransRemPatternList → PTransGetNestedheadersPattern
   const params = new URLSearchParams({ token, plant_id, stationtype_code, begin_dt, end_dt, format });
   const url = `${REST_BASE}/api/aquaDATService/Data?${params}`;
   const res = await fetch(url, { method: 'GET' });
@@ -68,9 +67,9 @@ async function readData({ token, plant_id, stationtype_code, begin_dt, end_dt, f
 
 // Write data via GraphQL mutation
 // SOP ภาคผนวก 3.2: update_transaction_datavalues with inline input_data array
-async function writeData(token, records) {
+async function writeData(token, records, { api } = {}) {
   if (_forceFail) throw new Error('[TEST] AquaDAT force-fail enabled');
-  if (USE_V2) return v2.writeData(token, records);   // v2: REST PTransJsonUpdate
+  if (isV2(api)) return v2.writeData(token, records);   // v2: REST PTransJsonUpdate
   const inputItems = records.map(r => {
     const date       = r.trans_dtm   || r.date  || '';
     const time       = r.trans_time  || r.time  || '';
@@ -104,8 +103,8 @@ async function writeData(token, records) {
 
 // Read remarks via GraphQL
 // SOP ภาคผนวก 4: get_transaction_remark inline, dates in YYYYMMDD format
-async function readRemarks(token, { plant_id, station_id = 0, begin_dt, end_dt, load_file_data = true }) {
-  if (USE_V2) return v2.readRemarks(token, { plant_id, station_id, begin_dt, end_dt });  // v2: PREM0101TransRemarkList (ไม่มี file_data)
+async function readRemarks(token, { plant_id, station_id = 0, begin_dt, end_dt, load_file_data = true, api }) {
+  if (isV2(api)) return v2.readRemarks(token, { plant_id, station_id, begin_dt, end_dt });  // v2: PREM0101TransRemarkList (ไม่มี file_data)
   const fileSelection = load_file_data
     ? `file_datas { file_name file_type file_data }`
     : '';
@@ -150,8 +149,8 @@ async function readRemarks(token, { plant_id, station_id = 0, begin_dt, end_dt, 
 }
 
 // Fetch current user profile from AquaDAT GraphQL (get_user_info)
-async function fetchUserProfile(token) {
-  if (USE_V2) return v2.fetchUserProfile(token);   // v2: อ่านจาก cache ที่เก็บตอน login
+async function fetchUserProfile(token, { api } = {}) {
+  if (isV2(api)) return v2.fetchUserProfile(token);   // v2: อ่านจาก cache ที่เก็บตอน login
   const query = `query {
     get_user_info {
       user_id
@@ -190,8 +189,8 @@ async function fetchUserProfile(token) {
 }
 
 // Write a remark to AquaDAT via GraphQL mutation
-async function writeRemark(token, { plant_id = 2, station_id = 20, trans_remark_date, trans_type = '', description }) {
-  if (USE_V2) return v2.writeRemark(token, { plant_id, station_id, trans_remark_date, trans_type, description });  // throws: ยังไม่อยู่ใน SOP
+async function writeRemark(token, { plant_id = 2, station_id = 20, trans_remark_date, trans_type = '', description, api }) {
+  if (isV2(api)) return v2.writeRemark(token, { plant_id, station_id, trans_remark_date, trans_type, description });  // throws: ยังไม่อยู่ใน SOP
   const payload = {
     variables: {},
     query: `mutation { update_transaction_remark(
@@ -218,4 +217,4 @@ async function writeRemark(token, { plant_id = 2, station_id = 20, trans_remark_
   return data.data?.update_transaction_remark;
 }
 
-module.exports = { USE_V2, restLogin, graphqlLogin, readData, writeData, readRemarks, writeRemark, fetchUserProfile, setForceFail, getForceFail };
+module.exports = { isV2, restLogin, graphqlLogin, readData, writeData, readRemarks, writeRemark, fetchUserProfile, setForceFail, getForceFail };

@@ -1,6 +1,7 @@
 // Who is calling — same role derivation as /api/auth/me. Shared by routes that guard writes.
 const { getDb } = require('./db');
 const { fetchUserProfile } = require('./aquadat');
+const { tokensOf } = require('./aqSession');
 
 const SUPERADMIN_NAME = process.env.SUPERADMIN_NAME || 'นายพีรพัฒน์ สุขขารมย์';
 const SUPERADMIN_ID = process.env.SUPERADMIN_ID || '00102616';
@@ -31,8 +32,16 @@ function requireAdmin(req, res, next) {
   next();
 }
 
+// ตัวตนผู้ใช้ (ชื่อ/role/whitelist/CAR) ไม่ขึ้นกับ persona: ใช้ v1 ก่อน (รวม bypass ออฟไลน์) ไม่มีค่อยใช้ v2
+function identityOf(req) {
+  const t = req.aq?.tokens || tokensOf(req);
+  if (t.v1) return { token: t.v1, api: 'v1' };
+  if (t.v2) return { token: t.v2, api: 'v2' };
+  return { token: null, api: null };
+}
+
 async function attachActor(req, res, next) {
-  const token = req.cookies?.aquadat_token;
+  const { token, api } = identityOf(req);
   if (!token) return res.status(401).json({ error: 'Not authenticated' });
   try {
     const payload = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString());
@@ -43,7 +52,7 @@ async function attachActor(req, res, next) {
       req.actor = { name: `${payload.sub}`, role, bypass: true, isAdmin: isSuperadmin, isSuperadmin };
       return next();
     }
-    const profile = await fetchUserProfile(token).catch(() => null);
+    const profile = await fetchUserProfile(token, { api }).catch(() => null);
     let role = null, isAdmin = false;
     if (profile?.name) {
       const entries = getDb().all('SELECT group_code, is_admin, synced_at FROM car_whitelist WHERE name = ?', [profile.name]);
@@ -61,4 +70,4 @@ async function attachActor(req, res, next) {
   }
 }
 
-module.exports = { attachActor, requireAdmin, can, isSuperadminIdentity, SCI_WRITE, SUPERADMIN_NAME, SUPERADMIN_ID };
+module.exports = { identityOf, attachActor, requireAdmin, can, isSuperadminIdentity, SCI_WRITE, SUPERADMIN_NAME, SUPERADMIN_ID };

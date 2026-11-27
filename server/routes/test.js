@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const { aqToken } = require('../services/aqSession');
 const fs = require('fs');
 const path = require('path');
 const { getDb, persist, nowTH } = require('../services/db');
@@ -22,7 +23,7 @@ const REQUIRED_CONFIG_FILES = [
 ];
 
 function requireAuth(req, res, next) {
-  if (!req.cookies?.aquadat_token) return res.status(401).json({ error: 'Not authenticated' });
+  if (!aqToken(req)) return res.status(401).json({ error: 'Not authenticated' });
   next();
 }
 
@@ -92,7 +93,7 @@ router.post('/seed-queue', requireAuth, (req, res) => {
 
 // POST /api/test/run-write — submit real records through the write path (to exercise fail path)
 router.post('/run-write', requireAuth, async (req, res) => {
-  const token = req.cookies.aquadat_token;
+  const token = aqToken(req);
   const fakeRecords = [{ configparam_id: 9999, trans_dtm: req.body.date || new Date().toISOString().split('T')[0], trans_time: '09:00', trans_value: '1', trans_type: 'RWS', plant_id: 2 }];
   let result = null, error = null;
   try {
@@ -102,8 +103,8 @@ router.post('/run-write', requireAuth, async (req, res) => {
     const db = getDb();
     const now = nowTH();
     db.run(
-      `INSERT INTO aquadat_queue (created_at, trans_dtm, payload, status) VALUES (?, ?, ?, 'pending')`,
-      [now, fakeRecords[0].trans_dtm, JSON.stringify(fakeRecords)]
+      `INSERT INTO aquadat_queue (created_at, trans_dtm, payload, status, target) VALUES (?, ?, ?, 'pending', ?)`,
+      [now, fakeRecords[0].trans_dtm, JSON.stringify(fakeRecords), req.aq?.persona || 'v1']
     );
     persist();
   }

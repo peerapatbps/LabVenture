@@ -1,6 +1,7 @@
 ﻿import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { getPersona, usePersona } from '../persona.js';
 import { get, post } from '../api.js';
 import { isSuperadmin, canOpenPage } from '../config/pageAccess.js';
 import { initRefDate, setRefDate, confirmNonToday } from '../utils/refDate.js';
@@ -358,6 +359,7 @@ export default function Record() {
   const [values, setValues] = useState({});
   const [submitted, setSubmitted] = useState(false);
   const [saveWarnings, setSaveWarnings] = useState(null); // { aquadat, excel } จาก /api/write/nodes
+  const [saveSystems, setSaveSystems] = useState(null);   // { v1: {ok}, v2: {ok,error} } ผลส่งแยกระบบ
   const [excelFail, setExcelFail] = useState(null);       // popup: { error, retried, done }
   const [carPrompts, setCarPrompts] = useState([]);
   const [algaeSpecies, setAlgaeSpecies] = useState({});
@@ -384,9 +386,10 @@ export default function Record() {
     try {
       const result = await syncDateToDb(selectedDate);
       const inserted = result.inserted ?? 0;
-      setSyncMsg(inserted === 0 ? 'AquaDAT ไม่มีข้อมูลวันนี้' : `อัปเดตแล้ว ${inserted} รายการ`);
-    } catch {
-      setSyncMsg('เชื่อมต่อ AquaDAT ไม่ได้');
+      const src = result.source === 'aquadat2' ? 'AquaDAT 2' : 'AquaDAT 1';   // sync ตามโหมดที่เลือก (ปุ่มใต้ LabVenture)
+      setSyncMsg(inserted === 0 ? `${src} ไม่มีข้อมูลวันนี้` : `อัปเดตจาก ${src} ${inserted} รายการ`);
+    } catch (e) {
+      setSyncMsg(`เชื่อมต่อ ${getPersona() === 'v2' ? 'AquaDAT 2' : 'AquaDAT 1'} ไม่ได้${e?.message && e.message !== 'Unauthorized' ? ` — ${e.message.slice(0, 60)}` : ''}`);
     } finally {
       setSyncing(false);
       setTimeout(() => setSyncMsg(null), 3000);
@@ -467,9 +470,11 @@ export default function Record() {
     enabled: !!selectedDate && !!selectedSlot,
   });
 
-  // Pre-fill from DB whenever date or slot changes
+  // Pre-fill from DB whenever date, slot or AquaDAT mode changes
+  // โหมด AquaDAT 2: param ที่มาจาก AquaDAT แสดงค่าจาก AquaDAT 2 (server เลือกตาม persona → existingValues.source)
+  const persona = usePersona();
   const { data: existingValues } = useQuery({
-    queryKey: ['node-values', selectedDate, selectedSlot],
+    queryKey: ['node-values', persona, selectedDate, selectedSlot],
     queryFn: () => get(`/api/write/nodes?date=${selectedDate}&slot=${encodeURIComponent(selectedSlot)}`),
     enabled: !!selectedDate && !!selectedSlot,
   });
@@ -625,6 +630,7 @@ export default function Record() {
       setCarPrompts(oor);
       setSubmitted(true);
       setSaveWarnings(data?.warnings ?? null);
+      setSaveSystems(data?.aquadatSystems ?? null);
       if (data?.warnings?.excel) setExcelFail({ error: data.warnings.excel, retried: false, done: false });
       qc.invalidateQueries({ queryKey: ['progress-nodes', selectedDate] });
       qc.invalidateQueries({ queryKey: ['progress-nodes-today', selectedDate] });
@@ -799,7 +805,7 @@ export default function Record() {
               <span className={`inline-block w-2 h-2 rounded-full ${
                 stage === 0 ? 'bg-red-500' : stage === 2 ? 'bg-amber-400' : 'bg-emerald-500'
               }`} />
-              {stage === 0 ? 'ออฟไลน์' : stage === 2 ? 'ซิงค์' : 'AquaDAT'}
+              {stage === 0 ? 'ออฟไลน์' : stage === 2 ? 'ซิงค์' : (existingValues?.source === 'aquadat2' ? 'AquaDAT 2' : 'AquaDAT 1')}
             </span>
             {(queueCount > 0 || excelQueueCount > 0) && (
               <button
@@ -1006,8 +1012,19 @@ export default function Record() {
               {saveWarnings?.excel && (
                 <p className="text-amber-700">⚠️ Excel ยังไม่ถูกเขียน (ไฟล์อาจเปิดค้างอยู่) — เข้าคิวแล้ว ระบบจะลองใหม่ทุก 5 นาที</p>
               )}
+              {/* ผลส่งแยกระบบ (ยิงทุกระบบที่ login อยู่) */}
+              {saveSystems && Object.keys(saveSystems).length > 0 && (
+                <div className="flex flex-wrap gap-2">
+                  {Object.entries(saveSystems).map(([sys, r]) => (
+                    <span key={sys} title={r.ok ? '' : r.error}
+                      className={`text-xs px-2 py-0.5 rounded-full border ${r.ok ? 'border-green-300 bg-white text-green-700' : 'border-amber-300 bg-amber-50 text-amber-700'}`}>
+                      {r.ok ? '✓' : r.queued === false ? '✕' : '⏳'} {sys === 'v2' ? 'AquaDAT 2' : 'AquaDAT 1'}{r.ok ? ' ส่งแล้ว' : r.queued === false ? ' ไม่สำเร็จ (ไม่ส่งซ้ำ)' : ' เข้าคิว'}
+                    </span>
+                  ))}
+                </div>
+              )}
               {saveWarnings?.aquadat && (
-                <p className="text-amber-700">⚠️ ยังส่ง AquaDAT ไม่สำเร็จ — เข้าคิวแล้ว จะส่งใหม่อัตโนมัติเมื่อ AquaDAT พร้อม</p>
+                <p className="text-amber-700">⚠️ ยังส่ง AquaDAT ไม่สำเร็จ ({saveWarnings.aquadat}){Object.values(saveSystems || {}).some(r => r.queued) ? ' — ระบบที่เข้าคิวจะส่งใหม่อัตโนมัติเมื่อระบบพร้อม' : ''}</p>
               )}
               {carPrompts.length > 0 && (
                 <div className="space-y-1">

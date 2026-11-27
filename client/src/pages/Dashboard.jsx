@@ -1,6 +1,7 @@
 ﻿import React, { useState, useEffect, useRef } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { get, post } from '../api.js';
+import { personaHeaders } from '../persona.js';
 import { Link, useNavigate } from 'react-router-dom';
 import { getRefDate, setRefDate } from '../utils/refDate.js';
 import DateSyncBar from '../components/DateSyncBar.jsx';
@@ -639,7 +640,7 @@ function MiniChartsSection({ canCar }) {
     queryFn: () =>
       fetch(LAB_CHART_ENDPOINT, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...personaHeaders() },
         credentials: 'include',
         body: JSON.stringify({ filter: activeFilter }),
       }).then(r => {

@@ -1,8 +1,9 @@
 const express = require('express');
 const router = express.Router();
+const { aqToken, writeTargets } = require('../services/aqSession');
+const { writeAll, writeAllQueued } = require('../services/aqWrite');
 const fs = require('fs');
 const path = require('path');
-const { writeData } = require('../services/aquadat');
 const { getDb, persist, nowTH } = require('../services/db');
 const { writeToExcel, buildDailyLab } = require('../services/excelWriter');
 const { rememberToken, processAquadatQueue, processExcelQueue } = require('../services/queueWorker');
@@ -10,7 +11,7 @@ const { rememberToken, processAquadatQueue, processExcelQueue } = require('../se
 const NODES_PATH = path.join(__dirname, '..', 'config', 'nodes.json');
 
 function requireAuth(req, res, next) {
-  if (!req.cookies?.aquadat_token) return res.status(401).json({ error: 'Not authenticated' });
+  if (!aqToken(req)) return res.status(401).json({ error: 'Not authenticated' });
   next();
 }
 
@@ -24,6 +25,28 @@ function getParamMap() {
     }
   }
   return map;
+}
+
+// param ที่มาจาก AquaDAT (มี configID/configparam_id) — โหมด v2 แสดงค่าของ param เหล่านี้จาก aquadat2_records
+const AQ_CONFIGS_PATH = path.join(__dirname, '..', 'config', 'aquadat_configs.json');
+function aquadatParamKeys() {
+  const keys = new Set();
+  try {
+    for (const g of JSON.parse(fs.readFileSync(AQ_CONFIGS_PATH, 'utf8')).groups || [])
+      for (const sg of g.subgroups || []) for (const p of sg.params || []) keys.add(normalizeParamKey(p.key));
+  } catch {}
+  for (const [k, p] of Object.entries(getParamMap())) if (p.configparam_id) keys.add(normalizeParamKey(k));
+  return keys;
+}
+
+// ค่าที่บันทึกเข้า AquaDAT 2 สำเร็จ → aquadat2_records (หน้า Sci โหมด v2 เห็นทันทีไม่ต้อง Sync)
+function mirrorToAquadat2(db, records, now) {
+  for (const r of records) {
+    db.run(
+      `INSERT OR REPLACE INTO aquadat2_records (param_key, trans_dtm, trans_time, trans_value, recorded_at) VALUES (?, ?, ?, ?, ?)`,
+      [normalizeParamKey(r.param_key), r.trans_dtm, r.trans_time, r.trans_value, now]
+    );
+  }
 }
 
 function getNodesConfig() {
@@ -457,6 +480,21 @@ router.get('/nodes', requireAuth, (req, res) => {
   const values = {};
   for (const r of rows) values[normalizeParamKey(r.param_key)] = r.trans_value;
 
+  // โหมด AquaDAT 2: param ที่มาจาก AquaDAT ใช้ค่าจาก aquadat2_records (Sync v2 / บันทึกเข้า v2)
+  // ไม่เอาค่าที่ Sync มาจาก AquaDAT 1 ใน node_records มาแสดงปน · param ของ LabVenture เอง (ไม่มี configID) ยังมาจาก node_records
+  const source = req.aq?.persona === 'v2' ? 'aquadat2' : 'aquadat1';
+  if (source === 'aquadat2') {
+    const aqKeys = aquadatParamKeys();
+    for (const k of Object.keys(values)) if (aqKeys.has(k)) delete values[k];
+    const v2rows = db.all(
+      `SELECT param_key, trans_value FROM aquadat2_records
+        WHERE trans_dtm = ? AND (trans_time = ? OR (? = 'daily' AND trans_time = 'daily'))`,
+      [date, slot, slot]
+    );
+    for (const r of v2rows) values[normalizeParamKey(r.param_key)] = r.trans_value;
+    return res.json({ date, slot, values, source });
+  }
+
   if (slot === 'daily') {
     const legacyJarRows = db.all(
       `SELECT param_key, trans_time, trans_value
@@ -470,22 +508,19 @@ router.get('/nodes', requireAuth, (req, res) => {
     applyJarTestLegacyReadCompat(values, legacyJarRows);
   }
 
-  res.json({ date, slot, values });
+  res.json({ date, slot, values, source });
 });
 
-// Write records to AquaDAT via GraphQL
+// Write records to every logged-in AquaDAT (1 และ/หรือ 2)
 router.post('/', requireAuth, async (req, res) => {
-  const token = req.cookies.aquadat_token;
   const { records } = req.body;
   if (!Array.isArray(records) || records.length === 0) {
     return res.status(400).json({ error: 'records array required' });
   }
-  try {
-    const result = await writeData(token, records);
-    res.json({ ok: true, result });
-  } catch (err) {
-    res.status(502).json({ error: err.message });
-  }
+  const out = await writeAll(req, records);
+  if (!out.targets.length) return res.status(401).json({ error: 'ยังไม่ได้ login AquaDAT 1 หรือ 2' });
+  if (!out.any_ok) return res.status(502).json({ error: out.error, systems: out.results });
+  res.json({ ok: true, systems: out.results, warning: out.error, result: out.results.v1?.result ?? out.results.v2?.result });
 });
 
 function serverTimeShiftRange() {
@@ -497,8 +532,7 @@ function serverTimeShiftRange() {
 
 // Write node-based records: save to local DB + forward to AquaDAT for params that have configparam_id
 router.post('/nodes', requireAuth, async (req, res) => {
-  const token = req.cookies.aquadat_token;
-  rememberToken(token);   // ให้ queueWorker มี token จริงไว้ retry aquadat_queue
+  for (const t of writeTargets(req)) rememberToken(t.token, t.api);   // ให้ queueWorker มี token จริงไว้ retry aquadat_queue
   const { records, plant_id, recorder_name } = req.body;
   if (!Array.isArray(records) || records.length === 0) {
     return res.status(400).json({ error: 'records array required' });
@@ -540,37 +574,19 @@ router.post('/nodes', requireAuth, async (req, res) => {
       trans_value: r.trans_value,
     }));
 
+  // ยิงทุกระบบที่ login อยู่ (AquaDAT 1 และ/หรือ 2) — v1 ที่ล้มเข้าคิว (aquadat_queue), v2 ที่ล้มไม่ส่งซ้ำ
   let aquadatResult = null;
   let aquadatError = null;
+  let aquadatSystems = {};
   if (aquadatRecords.length > 0) {
-    try {
-      aquadatResult = await writeData(token, aquadatRecords);
-    } catch (err) {
-      aquadatError = err.message;
-      console.error('[write/nodes] AquaDAT write failed:', err.message);
-      const transDtm = finalRecords[0]?.trans_dtm ?? '';
-      const newTransTime = aquadatRecords[0]?.trans_time;
-      const newCfgIds = new Set(aquadatRecords.map(r => r.configparam_id));
-      // Remove stale queue rows for the exact same (date, slot, overlapping params)
-      // Must match trans_time from payload — not just trans_dtm — to avoid cross-slot data loss
-      const existingRows = db.all(
-        `SELECT id, payload FROM aquadat_queue WHERE trans_dtm = ? AND status IN ('pending','dead')`,
-        [transDtm]
-      );
-      for (const row of existingRows) {
-        try {
-          const p = JSON.parse(row.payload);
-          const sameSlot = p[0]?.trans_time === newTransTime;
-          const overlaps = p.some(r => newCfgIds.has(r.configparam_id));
-          if (sameSlot && overlaps) db.run(`DELETE FROM aquadat_queue WHERE id = ?`, [row.id]);
-        } catch {}
-      }
-      db.run(
-        `INSERT INTO aquadat_queue (created_at, trans_dtm, payload, status) VALUES (?, ?, ?, 'pending')`,
-        [now, transDtm, JSON.stringify(aquadatRecords)]
-      );
+    const out = await writeAllQueued(req, aquadatRecords);
+    aquadatSystems = out.results;
+    if (out.results.v2?.ok) {
+      mirrorToAquadat2(db, finalRecords.filter(r => paramMap[r.param_key]?.configparam_id), now);
       persist();
     }
+    aquadatResult = out.results.v1?.result ?? out.results.v2?.result ?? null;
+    aquadatError = out.error;
   }
 
   // Save recorder per shift (shift determined by server clock at time of submission)
@@ -613,9 +629,11 @@ router.post('/nodes', requireAuth, async (req, res) => {
     derived: derivedRecords.length,
     aquadat: aquadatRecords.length,
     aquadatResult,
+    aquadatSystems,
     excelResult,
     warnings: {
       aquadat: aquadatError ?? null,
+      aquadat_by_system: Object.fromEntries(Object.entries(aquadatSystems).filter(([, r]) => !r.ok).map(([k, r]) => [k, r.error])),
       excel: excelError ?? null,
     },
   });
@@ -663,7 +681,7 @@ router.post('/dosage', requireAuth, async (req, res) => {
 router.get('/queue', requireAuth, (req, res) => {
   const db = getDb();
   const items = db.all(
-    `SELECT id, created_at, trans_dtm, attempts, last_error, status,
+    `SELECT id, created_at, trans_dtm, attempts, last_error, status, COALESCE(target, 'v1') AS target,
             'retry_' || trans_dtm || '_' || id AS script_name
        FROM aquadat_queue
       WHERE status IN ('pending', 'dead')
@@ -689,12 +707,12 @@ router.post('/queue/retry-excel', requireAuth, async (req, res) => {
 
 // POST /api/write/queue/retry — retry all pending/dead items (AquaDAT ด้วย token ผู้ใช้ปัจจุบัน + Excel)
 router.post('/queue/retry', requireAuth, async (req, res) => {
-  const token = req.cookies.aquadat_token;
-  rememberToken(token);
+  const tokens = {};
+  for (const t of writeTargets(req)) { rememberToken(t.token, t.api); tokens[t.api] = t.token; }   // ไม่นับ bypass
   const statuses = ['pending', 'dead'];
-  const aquadat = token.endsWith('.bypass')
-    ? { skipped: true, succeeded: 0, failed: 0 }
-    : await processAquadatQueue(token, { statuses });
+  const aquadat = Object.keys(tokens).length
+    ? await processAquadatQueue(tokens, { statuses })
+    : { skipped: true, succeeded: 0, failed: 0 };
   const excel = await processExcelQueue({ statuses });
   res.json({
     ok: true,

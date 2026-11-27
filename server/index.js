@@ -15,6 +15,7 @@ const PORT = process.env.PORT || 8889;
 app.use(cors({ origin: true, credentials: true }));
 app.use(express.json({ limit: '5mb' }));   // debug-miss รับแถวข้อมูลทั้งวัน (เดิม 100kb)
 app.use(cookieParser());
+app.use(require('./services/aqSession').middleware);   // req.aq: persona (v1/v2) + token ของแต่ละระบบ
 
 // Routes
 app.use('/api/auth', require('./routes/auth'));

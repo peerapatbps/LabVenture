@@ -353,8 +353,17 @@ function flattenPattern(data, day, transType, plantId) {
 //       ถือค่ารายชั่วโมงจริง (cfg 873/875/876/878) → ต้องอ่าน ไม่งั้นรายงานประจำวันฝั่ง DPS เป็น null
 //   เรียง pattern ปกติก่อน เพื่อให้ค่าจาก pattern ปกติชนะตอนตัดซ้ำ
 const normName = n => String(n || '').replace(/\(\s*formula\s*\)/ig, '').replace(/\s+/g, ' ').trim().toLowerCase();
+//   transType ว่าง: สถานีวิเคราะห์คุณภาพน้ำ (stationId 20) มี pattern 549/551/557/558/559/560 ที่ transType = ""
+//   (มีแค่ 556/561 = "QWS") → ใช้ประเภทของสถานี (transType ที่พบมากสุดในสถานีนั้น) ไม่งั้น Jar Test/Bacteria/Test 2 HR. หาย
+function stationTypeOf(list) {
+  const n = {};
+  for (const p of list || []) { const t = String(p?.transType || '').toUpperCase(); if (t) n[t] = (n[t] || 0) + 1; }
+  return Object.keys(n).sort((a, b) => n[b] - n[a])[0] || '';
+}
 function selectPatterns(list, types) {
-  const ps = (list || []).filter(p => p && types.includes(String(p.transType || '').toUpperCase()));
+  const st = stationTypeOf(list);
+  const ps = (list || []).filter(Boolean).map(p => (p.transType ? p : { ...p, transType: st }))
+    .filter(p => types.includes(String(p.transType || '').toUpperCase()));
   const plainNames = new Set(ps.filter(p => !p.isFormula).map(p => normName(p.patternName)));
   const keep = ps.filter(p => !p.isFormula || !plainNames.has(normName(p.patternName)));
   return keep.sort((a, b) => Number(!!a.isFormula) - Number(!!b.isFormula));
@@ -416,13 +425,36 @@ function toIsoDate(r) {
   const d = String(r.trans_dtm || r.date || '').trim();
   return `${ceDate(d)}T00:00:00`;
 }
+// trans_type ว่าง (เช่น OP บันทึก: operator_nodes.json ไม่มี trans_type → client ส่ง "") — v1 รับได้แต่ v2 บังคับ
+// → หาจากตารางบันทึก: cfg อยู่สถานีไหนใน operator_nodes.json → ประเภทสถานี (CHEM = cds) · อ่านใหม่เมื่อไฟล์เปลี่ยน
+const NODES_PATH = require('path').join(__dirname, '..', 'config', 'operator_nodes.json');
+let _cfgType = { mtime: 0, map: new Map() };
+function stationTransType(id) {
+  const m = String(id || '').toUpperCase().match(/^(RWS|CHEM|CDS|CWS|FWS|TPS|DPS|QWS|CTS)/);
+  return m ? (m[1] === 'CHEM' ? 'cds' : m[1].toLowerCase()) : '';
+}
+function cfgTransType(cfg) {
+  try {
+    const fs = require('fs');
+    const mtime = fs.statSync(NODES_PATH).mtimeMs;
+    if (mtime !== _cfgType.mtime) {
+      const map = new Map();
+      for (const st of JSON.parse(fs.readFileSync(NODES_PATH, 'utf8')).stations || []) {
+        const t = stationTransType(st.trans_type || st.id);
+        for (const tp of st.topics || []) for (const p of tp.params || []) if (t && !map.has(Number(p.configparam_id))) map.set(Number(p.configparam_id), t);
+      }
+      _cfgType = { mtime, map };
+    }
+  } catch { /* ไม่มีไฟล์ → คืนว่าง แล้ว writeData แจ้ง item ไม่ครบ */ }
+  return _cfgType.map.get(Number(cfg)) || '';
+}
 function toItem(r) {
   return {
     date: toIsoDate(r),
     time: String(r.trans_time ?? r.time ?? '').slice(0, 5),
     value: String(r.trans_value ?? r.value ?? ''),
     configparam_id: Number(r.configparam_id),
-    trans_type: String(r.trans_type ?? '').toLowerCase(),   // SOP: ตัวพิมพ์เล็ก
+    trans_type: String(r.trans_type || cfgTransType(r.configparam_id)).toLowerCase(),   // SOP: ตัวพิมพ์เล็ก
     flag_value: '0',
   };
 }
@@ -510,12 +542,41 @@ async function diagnose(token, { plant_id, date, configparam_ids = [] }) {
   return out;
 }
 
+// ── อ่าน pattern เดียว (หน้า OP บันทึก) → { [configparam_id]: { 'HH:mm': value } } ───────────
+// ids = pattern ตามลำดับความสำคัญ: ค่าจาก pattern แรกชนะ (ปกติก่อน (Formula) — ดู config/aquadat_patterns.json)
+// ข้าม: ช่องสูตร '=...', ช่องว่าง, 00:00 className "yesterday" (= 24:00 ของวันก่อน)
+async function readPatternsHistory(token, patternIds, date) {
+  const day = ceDate(date);
+  const out = {};
+  for (const id of patternIds) {
+    const d = await post(token, '/api/Trans/PTransGetNestedheadersPattern', {
+      patternId: String(id), transDate: day, dayshiftId: '0', shapeId: '', includeDatasPattern: true,
+    });
+    let n = 0;
+    for (const blk of Array.isArray(d) ? d : []) for (const dp of blk?.datasPattern || []) for (const row of parseVarData(dp?.varData)) {
+      for (const c of Array.isArray(row) ? row : []) {
+        if (!c || c._id == null) continue;
+        if (String(c.className || '').toLowerCase() === 'yesterday') continue;
+        const v = c.value == null ? '' : String(c.value).trim();
+        if (v === '' || v.startsWith('=')) continue;
+        const t = String(c._time || '').slice(0, 5);
+        if (!/^\d{2}:\d{2}$/.test(t)) continue;
+        const k = String(c._id);
+        if (!out[k]) out[k] = {};
+        if (!(t in out[k])) { out[k][t] = v; n++; }
+      }
+    }
+    dbg(`readPatternsHistory pattern=${id} ${day}: +${n} ค่า`);
+  }
+  return out;
+}
+
 async function writeRemark() {
   throw new Error('aquadat2: การเขียนหมายเหตุยังไม่อยู่ใน SOP (มีเฉพาะอ่าน PREM0101TransRemarkList) — ยังใช้ไม่ได้ใต้ v2');
 }
 
 module.exports = {
-  login, refresh, writeData, readData, diagnose, readRemarks, writeRemark, fetchUserProfile, V2_BASE,
+  login, refresh, writeData, readData, readPatternsHistory, diagnose, readRemarks, writeRemark, fetchUserProfile, V2_BASE,
   // ส่วนภายใน export ไว้ให้ test
   _internal: { selectPatterns, ceDate, daysBetween, mdyToIso, parseVarData, flattenPattern, toItem, qualifyUser, parseLoginForm, parseSamlResponse, extractOneTimeToken, metaCache },
   __setFetch,

@@ -8,6 +8,7 @@ const ExcelJS = require('exceljs');
 const { sendFile } = require('../services/sendFile');
 const { getDb, nowTH } = require('../services/db');
 const { fetchUserProfile } = require('../services/aquadat');
+const { identityOf } = require('../services/actor');
 
 const EXPORTER = path.join(__dirname, '..', 'algae_exporter.py');
 const MASTER = path.join(__dirname, '..', 'templates', 'Algae_theme.xlsx');
@@ -19,11 +20,11 @@ function decodeToken(token) {
 }
 
 async function resolveSignerInfo(req) {
-  const token = req.cookies?.aquadat_token;
+  const { token, api } = identityOf(req);   // ตัวตน: v1 ก่อน ไม่มีค่อย v2
   if (!token) return null;
   const payload = decodeToken(token);
   if (!payload || payload.exp < Date.now() / 1000) return null;
-  const profile = await fetchUserProfile(token).catch(() => null);
+  const profile = await fetchUserProfile(token, { api }).catch(() => null);
   if (!profile?.name) return null;
   const db = getDb();
   const entry = db.get(

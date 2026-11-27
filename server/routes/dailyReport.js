@@ -8,6 +8,12 @@ const { getDb, nowTH } = require('../services/db');
 const { fetchAquadatHistory, fetchAllStationsHistory, fetchDailyReportHistory, fetchOnePattern, DAILY_REPORT_ENTRIES, DAILY_REPORT_STATIONS } = require('../services/aquadatHistory');
 const { getStage } = require('../services/stageMonitor');
 const { readData } = require('../services/aquadat');
+const { aqToken, currentApi } = require('../services/aqSession');
+
+// GraphQL pattern (aquadatHistory.js) มีแค่ AquaDAT 1 → persona v1 เท่านั้น; persona v2 อ่านผ่าน readData (REST v2)
+function v1PatternToken(req) {
+  return req.aq?.persona === 'v2' ? null : aqToken(req);
+}
 const { buildMhCells, overlayDbCells, writeMhReport, backwashByPhase } = require('../services/mhReport');
 const { sendFile } = require('../services/sendFile');
 
@@ -164,11 +170,13 @@ function loadSettings() {
 }
 
 // In-memory cache: { [date]: { [stationId]: { [cfgId]: { [slot]: value } } } }
+// key = "<persona>|<date>" — ข้อมูล v1 กับ v2 ไม่ปนกัน (persona จาก services/aqSession.js)
 const historyCache = {};
+const ck = date => `${currentApi()}|${date}`;
 
 function getCache(date) {
-  if (!historyCache[date]) historyCache[date] = {};
-  return historyCache[date];
+  if (!historyCache[ck(date)]) historyCache[ck(date)] = {};
+  return historyCache[ck(date)];
 }
 
 function sseHeaders(res) {
@@ -190,8 +198,18 @@ router.get('/stream', async (req, res) => {
   }
   sseHeaders(res);
 
-  if (getStage() === 1) {
-    const token = req.cookies?.aquadat_token;
+  if (getStage() === 1 && req.aq?.persona === 'v2' && aqToken(req)) {
+    // AquaDAT 2: อ่านทุกสถานีรายงานด้วย readData (ไม่มี GraphQL pattern)
+    sseSend(res, { type: 'step', station: 'aquadat2', status: 'loading' });
+    try {
+      const result = await fetchRestHistory(date, aqToken(req), Object.keys(DR_CONFIGIDS));
+      Object.assign(getCache(date), result);
+      sseSend(res, { type: 'step', station: 'aquadat2', status: 'done', count: Object.keys(result).length });
+    } catch (e) {
+      sseSend(res, { type: 'step', station: 'aquadat2', status: 'error', msg: e.message });
+    }
+  } else if (getStage() === 1) {
+    const token = v1PatternToken(req);
     if (token) {
       const cache = getCache(date);
       const result = await fetchDailyReportHistory(
@@ -209,7 +227,7 @@ router.get('/stream', async (req, res) => {
 
   sseSend(res, { type: 'step', station: 'compute', status: 'loading' });
   try {
-    const cache = historyCache[date] || null;
+    const cache = historyCache[ck(date)] || null;
     const report = computeDailyReport(date, loadSettings(), Object.keys(cache || {}).length ? cache : null);
     sseSend(res, { type: 'step', station: 'compute', status: 'done' });
     sseSend(res, { type: 'done', report });
@@ -233,8 +251,18 @@ router.get('/stream-station', async (req, res) => {
     return res.end();
   }
 
-  if (getStage() === 1) {
-    const token = req.cookies?.aquadat_token;
+  if (getStage() === 1 && req.aq?.persona === 'v2' && aqToken(req)) {
+    sseSend(res, { type: 'step', station, status: 'loading' });
+    try {
+      const result = await fetchRestHistory(date, aqToken(req), [station]);
+      const out = result[station] || {};
+      getCache(date)[station] = out;
+      sseSend(res, { type: 'step', station, status: 'done', count: Object.values(out).reduce((n, sl) => n + Object.keys(sl).length, 0) });
+    } catch (e) {
+      sseSend(res, { type: 'step', station, status: 'error', msg: e.message });
+    }
+  } else if (getStage() === 1) {
+    const token = v1PatternToken(req);
     if (token) {
       const dayshift_id = getDayshiftId(date);
       sseSend(res, { type: 'step', station, status: 'loading' });
@@ -262,7 +290,7 @@ router.get('/stream-station', async (req, res) => {
 
   sseSend(res, { type: 'step', station: 'compute', status: 'loading' });
   try {
-    const cache = historyCache[date] || null;
+    const cache = historyCache[ck(date)] || null;
     const report = computeDailyReport(date, loadSettings(), Object.keys(cache || {}).length ? cache : null);
     sseSend(res, { type: 'step', station: 'compute', status: 'done' });
     sseSend(res, { type: 'done', report });
@@ -338,7 +366,7 @@ router.get('/stream-station-stage0', async (req, res) => {
 
   sseSend(res, { type: 'step', station: 'compute', status: 'loading' });
   try {
-    const cache = historyCache[date] || null;
+    const cache = historyCache[ck(date)] || null;
     const report = computeDailyReport(date, loadSettings(), Object.keys(cache || {}).length ? cache : null);
     sseSend(res, { type: 'step', station: 'compute', status: 'done' });
     sseSend(res, { type: 'done', report });
@@ -408,7 +436,7 @@ router.get('/fetch-db', async (req, res) => {
   }
 
   // Replace this date's cache so stale AquaDAT/Uroboros data does not mix in
-  historyCache[date] = map;
+  historyCache[ck(date)] = map;
 
   try {
     const report = computeDailyReport(date, loadSettings(), used ? map : null);
@@ -440,7 +468,7 @@ router.get('/fetch-all', async (req, res) => {
   const cache = getCache(date);
 
   if (getStage() === 1) {
-    const token = req.cookies?.aquadat_token;
+    const token = aqToken(req);
     if (!token) return res.status(401).json({ error: 'ยังไม่ได้ login AquaDAT' });
     try {
       Object.assign(cache, await fetchRestHistory(date, token, Object.keys(DR_CONFIGIDS)));
@@ -498,7 +526,7 @@ router.get('/fetch-station', async (req, res) => {
   if (getStage() === 1) {
     // Spatial query: one REST call for this station's type. The same call
     // returns sibling stations of that type (RWS1+RWS2, …), so refresh them too.
-    const token = req.cookies?.aquadat_token;
+    const token = aqToken(req);
     if (!token) return res.status(401).json({ error: 'ยังไม่ได้ login AquaDAT' });
     const type = SID_STATIONTYPE[station];
     const sids = Object.keys(SID_STATIONTYPE).filter(s => SID_STATIONTYPE[s] === type);
@@ -537,7 +565,7 @@ router.get('/recompute', (req, res) => {
   const { date } = req.query;
   if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date))
     return res.status(400).json({ error: 'date required (YYYY-MM-DD)' });
-  const cache = historyCache[date];
+  const cache = historyCache[ck(date)];
   if (!cache || !Object.keys(cache).length) return res.json({ cached: false });
   try {
     const report = computeDailyReport(date, loadSettings(), cache);
@@ -552,7 +580,7 @@ router.get('/recompute', (req, res) => {
 // GET /api/daily-report/debug-cache?date=&sid=&cid=  — read-only view of historyCache
 router.get('/debug-cache', (req, res) => {
   const { date, sid, cid } = req.query;
-  const c = historyCache[date] || {};
+  const c = historyCache[ck(date)] || {};
   if (sid && cid) return res.json(c[sid]?.[cid] ?? null);
   if (sid) return res.json(c[sid] ?? null);
   res.json(Object.fromEntries(Object.entries(c).map(([s, m]) => [s, Object.keys(m || {}).length])));
@@ -574,7 +602,7 @@ function summarizeMisses(date, historyMap) {
 router.get('/debug-miss', (req, res) => {
   const { date } = req.query;
   if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return res.status(400).json({ error: 'date required (YYYY-MM-DD)' });
-  const cache = historyCache[date];
+  const cache = historyCache[ck(date)];
   if (!cache || !Object.keys(cache).length) return res.status(404).json({ error: 'ยังไม่มี cache ของวันนี้ — เรียก /fetch-all ก่อน หรือใช้ POST' });
   res.json(summarizeMisses(date, cache));
 });
@@ -595,8 +623,8 @@ router.get('/debug', async (req, res) => {
   const { date } = req.query;
   if (!date) return res.status(400).json({ error: 'date required' });
   if (getStage() !== 1) return res.json({ stage: getStage(), msg: 'not stage 1' });
-  const token = req.cookies?.aquadat_token;
-  if (!token) return res.json({ error: 'no token' });
+  const token = v1PatternToken(req);
+  if (!token) return res.json({ error: 'no token (debug นี้ใช้ GraphQL ของ AquaDAT 1 เท่านั้น)' });
   const historyMap = {};
   for (const sid of DAILY_REPORT_STATIONS) {
     historyMap[sid] = await fetchAquadatHistory(sid, null, date, token);
@@ -622,11 +650,8 @@ router.get('/', async (req, res) => {
   try {
     let historyMap = null;
     if (getStage() === 1) {
-      const token = req.cookies?.aquadat_token;
-      if (token) {
-        historyMap = await fetchAllStationsHistory(date, token);
-        console.log('[daily-report] fetched AquaDAT history for', date);
-      }
+      historyMap = await liveHistory(date, req);
+      if (historyMap) console.log(`[daily-report] fetched AquaDAT ${req.aq?.persona || 'v1'} history for`, date);
     }
     const report = computeDailyReport(date, loadSettings(), historyMap);
     res.json(report);
@@ -643,8 +668,7 @@ router.post('/validate', async (req, res) => {
   try {
     let historyMap = null;
     if (getStage() === 1) {
-      const token = req.cookies?.aquadat_token;
-      if (token) historyMap = await fetchAllStationsHistory(date, token);
+      historyMap = await liveHistory(date, req);
     }
     const r = computeDailyReport(date, loadSettings(), historyMap);
 
@@ -712,11 +736,19 @@ router.get('/preparers', (req, res) => {
 });
 
 // History for `date` as the page shows it: the data already fetched by QUERY DATA / FROM DB.
+// ดึงสด: v1 = GraphQL pattern (เดิม), v2 = readData REST · ไม่มี token = null
+async function liveHistory(date, req) {
+  const token = aqToken(req);
+  if (!token) return null;
+  if (req.aq?.persona === 'v2') return fetchRestHistory(date, token, Object.keys(DR_CONFIGIDS));
+  return fetchAllStationsHistory(date, token);
+}
+
 // Nothing queried yet → fetch the same way QUERY DATA does (stage 1 = AquaDAT REST). null = none.
 async function historyForDate(date, req) {
   const cache = getCache(date);
   if (!Object.keys(cache).length && getStage() === 1) {
-    const token = req.cookies?.aquadat_token;
+    const token = aqToken(req);
     if (token) Object.assign(cache, await fetchRestHistory(date, token, Object.keys(DR_CONFIGIDS)));
   }
   return Object.keys(cache).length ? cache : null;
@@ -952,7 +984,7 @@ router.get('/export-mh.xlsx', async (req, res) => {
     try { cells = saved.MhCells ? JSON.parse(saved.MhCells) : null; } catch { cells = null; }
     if (!cells) {
       // Never call AquaDAT here: use only data already in memory (QUERY DATA / FROM DB) or the local DB.
-      const cache = historyCache[date];
+      const cache = historyCache[ck(date)];
       const historyMap = cache && Object.keys(cache).length ? cache : null;
       cells = buildMhCells(computeDailyReport(date, loadSettings(), historyMap), historyMap);
       const detail = db.get('SELECT * FROM detail_table WHERE DateKey = ?', [date]);
@@ -987,7 +1019,7 @@ router.get('/export-mh.xlsx', async (req, res) => {
 // Report computed from the data last queried for `date` (fetch-all / fetch-station),
 // with current settings. null → nothing queried yet. Used by the DailyLab export.
 function getCachedReport(date) {
-  const cache = historyCache[date];
+  const cache = historyCache[ck(date)];
   if (!cache || !Object.keys(cache).length) return null;
   return computeDailyReport(date, loadSettings(), cache);
 }
@@ -1092,7 +1124,7 @@ async function runAuto(date, attempt, token) {
 
     // Fresh query (same call as QUERY DATA → ALL) so data from an earlier attempt does not mix in
     const fresh = await fetchRestHistory(date, token, Object.keys(DR_CONFIGIDS));
-    historyCache[date] = fresh;
+    historyCache[ck(date)] = fresh;
     const historyMap = Object.keys(fresh).length ? fresh : null;
     const report = computeDailyReport(date, loadSettings(), historyMap);
     const fwsMap = { FWS1: fresh.FWS1 || null, FWS2: fresh.FWS2 || null };
