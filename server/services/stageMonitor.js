@@ -1,30 +1,32 @@
 const http = require('http');
 
 const BELLBEAST_STAGE_URL = process.env.BELLBEAST_STAGE_URL || 'http://localhost:443/api/stage';
-const POLL_INTERVAL_MS = parseInt(process.env.STAGE_POLL_MS, 10) || 30_000;   // env ใช้แค่ใน E2E
+const POLL_INTERVAL_MS = parseInt(process.env.STAGE_POLL_MS, 10) || 30_000;   // 30s = aquadat.ping cadence; env ใช้แค่ใน E2E
+// Debounce: a new reading must repeat this many consecutive polls before it is
+// committed. Shields every stage consumer from a flapping Aquadat.ping (1,0,1,0…)
+// and from one-off BellBeast network blips. ~2 × 30s ≈ 60s to switch.
+const STABLE_POLLS = 2;
 
-let _stage = 1;
-let _known = false; // true only when BellBeast's stage came from Aquadat.ping (not its "default" fallback / unreachable)
+// Committed state
+let _stage = 1;         // last KNOWN numeric stage (kept for display when it later goes unknown)
+let _known = false;     // true only when BellBeast's stage came from Aquadat.ping (not its "default" fallback / unreachable)
 let _lastPoll = null;
-const _listeners = [];
 
-// Stage for data paths (daily report, writes, queue). Unknown → keeps last value / 1, as before.
-function getStage() { return _stage; }
+// Debounce candidate (a reading that disagrees with committed, awaiting confirmation)
+let _pendKnown = null;
+let _pendStage = null;
+let _pendCount = 0;
+
+// Effective stage for ALL data paths (writes, queue flush, daily report, login).
+// Unknown (Aquadat.ping down / BellBeast unreachable) → 0 (offline), so callers
+// treat the plant as offline instead of falsely assuming AquaDAT is live.
+function getStage() { return _known ? _stage : 0; }
 
 function isStageKnown() { return _known; }
 
-// Stage for the login page + bypass: unknown → 0 (offline), so the bypass buttons show
-// when Aquadat.ping isn't running or BellBeast can't be reached.
+// Kept as an explicit alias for the login page + bypass buttons. Same value as
+// getStage() now that getStage() also folds in _known.
 function getLoginStage() { return _known ? _stage : 0; }
-
-function onStageChange(cb) { _listeners.push(cb); }
-
-function _notify(prev, next) {
-  if (prev === next) return;
-  for (const cb of _listeners) {
-    try { cb(next, prev); } catch {}
-  }
-}
 
 function _fetchStage() {
   return new Promise((resolve) => {
@@ -44,17 +46,39 @@ function _fetchStage() {
   });
 }
 
+// Does a reading already match what we have committed? (stage value is irrelevant while unknown)
+function _matchesCommitted(known, stage) {
+  if (known !== _known) return false;
+  return known ? stage === _stage : true;
+}
+
 async function _poll() {
-  const prev = _stage;
-  const result = await _fetchStage();
   _lastPoll = new Date().toISOString();
-  const known = !!result?.known;
-  if (known !== _known) console.log(`[stageMonitor] stage ${known ? 'known (Aquadat.ping)' : 'unknown → login offline'}`);
+  const result = await _fetchStage();
+  // Unreachable → treat as "unknown" reading; keep last numeric for display, known=false.
+  const known = result === null ? false : !!result.known;
+  const stage = result === null ? _stage : result.stage;
+
+  // Reading agrees with committed state → clear any pending candidate.
+  if (_matchesCommitted(known, stage)) { _pendKnown = null; _pendStage = null; _pendCount = 0; return; }
+
+  // Reading disagrees → it must persist STABLE_POLLS times before we commit it.
+  const sameAsPending = _pendCount > 0 && known === _pendKnown && (known ? stage === _pendStage : true);
+  if (sameAsPending) {
+    _pendCount++;
+  } else {
+    _pendKnown = known; _pendStage = stage; _pendCount = 1;
+  }
+  if (_pendCount < STABLE_POLLS) return;
+
+  // Commit the debounced reading.
+  const prevEff = getStage();
   _known = known;
-  if (result !== null && result.stage !== prev) {
-    _stage = result.stage;
-    console.log(`[stageMonitor] stage ${prev} → ${result.stage}`);
-    _notify(prev, result.stage);
+  if (known) _stage = stage;   // only overwrite the numeric when it is actually known
+  _pendKnown = null; _pendStage = null; _pendCount = 0;
+  const newEff = getStage();
+  if (newEff !== prevEff) {
+    console.log(`[stageMonitor] stage ${prevEff} → ${newEff}${_known ? ' (Aquadat.ping)' : ' (unknown → offline)'}`);
   }
 }
 
@@ -63,4 +87,4 @@ function start() {
   setInterval(_poll, POLL_INTERVAL_MS);
 }
 
-module.exports = { getStage, isStageKnown, getLoginStage, onStageChange, start };
+module.exports = { getStage, isStageKnown, getLoginStage, start };

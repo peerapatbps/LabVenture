@@ -31,11 +31,13 @@ app.use('/api/aquadat', require('./routes/aquadatProcess'));
 app.use('/api/chem-intake', require('./routes/chemIntake'));
 app.use('/api/chem-lab', require('./routes/chemLab'));
 app.use('/api/algae', require('./routes/algae'));
+app.use('/api/mgmt-upload', require('./routes/mgmtUpload'));   // ส่งรายงานขึ้นระบบผู้บริหาร 172.16.198.150
 app.use('/api/lab', require('./routes/labChart'));
 app.use('/api/test', require('./routes/test'));
 app.use('/api/operator', require('./routes/operator'));
 app.use('/api/daily-report', require('./routes/dailyReport'));
 app.use('/api/testmode', require('./routes/testMode'));   // /config test panel (super admin)
+app.use('/api/kpi', require('./routes/kpi'));             // ตัวชี้วัด Output/Outcome (CAR Lean) — BellBeast หน้า KpiQuery อ่านผ่าน proxy
 // Event Class — also under /labventure/api: Uroboros pulls LabVenture directly (not via BellBeast proxy)
 const eventClassRouter = require('./routes/eventClass');
 app.use('/api/eventclass', eventClassRouter);
@@ -77,13 +79,14 @@ async function start() {
   stageMonitor.start();
   queueWorker.start();
   alarmWatcher.start();
+  require('./services/kpi').start();   // fact + metric ตอนเปิด (ย้อนเต็มช่วง) แล้วทุก kpi.schedule_minutes
   app.listen(PORT, () => {
     console.log(`LabVenture server running on http://localhost:${PORT}`);
     // Deploy machine may be set to พ.ศ. (Buddhist calendar). Server dates use toISOString()/nowTH() = always ค.ศ.;
     // only toLocale*() without a locale would follow the machine — never use it for stored/sent dates.
     const { locale, calendar } = Intl.DateTimeFormat().resolvedOptions();
     if (calendar !== 'gregory')
-      console.warn(`[CALENDAR] machine locale ${locale} uses calendar=${calendar} (พ.ศ.) — date strings must use toISOString()/nowTH(), not toLocale*() without a locale`);
+      console.log(`[CALENDAR] machine locale ${locale} uses calendar=${calendar} (พ.ศ.) — date strings must use toISOString()/nowTH(), not toLocale*() without a locale`);
     else
       console.log(`[CALENDAR] machine locale ${locale} calendar=gregory (ค.ศ.)`);
   });

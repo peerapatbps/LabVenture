@@ -4,6 +4,7 @@ const fs = require('fs');
 const os = require('os');
 
 const WRITER = path.join(__dirname, '..', 'excel_writer.py');
+const CROPPER = path.join(__dirname, '..', 'scripts', 'crop_report.py');
 
 let _excelForceFail = false;
 function setExcelForceFail(v) { _excelForceFail = !!v; }
@@ -60,4 +61,26 @@ async function buildDailyLab(dates, records, recordersByDate = {}, cells = {}, f
   }
 }
 
-module.exports = { writeToExcel, buildDailyLab, setExcelForceFail, getExcelForceFail };
+// ครอบไฟล์ DailyLab ให้เหลือเฉพาะส่วนรายงาน (+ ท้ายลายเซ็น) — ใช้ก่อนส่งขึ้นระบบผู้บริหาร
+// (ตัดพื้นที่ helper/LIST ที่ theme พกมา ให้เหมือนไฟล์ที่คนอัปโหลดในงานปกติ) — ดู scripts/crop_report.py
+async function cropDailyLab(buffer) {
+  const base = path.join(os.tmpdir(), `lv_crop_${process.pid}_${Date.now()}`);
+  const inF = `${base}.in.xlsx`, outF = `${base}.out.xlsx`;
+  fs.writeFileSync(inF, buffer);
+  try {
+    await new Promise((resolve, reject) => {
+      const py = spawn('python', [CROPPER, inF, outF]);
+      py.stderr.setEncoding('utf8');
+      let err = '';
+      py.stderr.on('data', d => err += d);
+      py.on('error', reject);
+      py.on('close', code => (code === 0 && fs.existsSync(outF) ? resolve() : reject(new Error(err || `crop exit ${code}`))));
+    });
+    return fs.readFileSync(outF);
+  } finally {
+    fs.rmSync(inF, { force: true });
+    fs.rmSync(outF, { force: true });
+  }
+}
+
+module.exports = { writeToExcel, buildDailyLab, cropDailyLab, setExcelForceFail, getExcelForceFail };

@@ -583,6 +583,7 @@ function WhitelistTab() {
 
   const g1 = whitelist.filter(e => e.group_code === '1');
   const g2s = [1, 2, 3, 4].map(s => whitelist.filter(e => e.group_code === '2' && e.shift === s));
+  const g2n = whitelist.filter(e => e.group_code === '2' && !(e.shift >= 1 && e.shift <= 4));   // ยังไม่กำหนดผลัด (เช่น ลูกจ้างจาก AquaDAT)
   const g3a = whitelist.filter(e => e.group_code === '3a');
   const g3b = whitelist.filter(e => e.group_code === '3b');
 
@@ -590,7 +591,8 @@ function WhitelistTab() {
     setSyncing(true); setSyncMsg('');
     try {
       const r = await post('/api/car-admin/sync', {});
-      setSyncMsg(`✅ Sync สำเร็จ: ${r.synced} รายชื่อ${r.errors?.length ? ` (${r.errors.length} org ล้มเหลว)` : ''}`);
+      const bad = (r.errors || []).map(x => x.orgCode === 'aquadat' ? `AquaDAT: ${x.error}` : `org ${x.orgCode}`);
+      setSyncMsg(`${bad.length ? '⚠️' : '✅'} Sync: ${r.synced} รายชื่อ (ผู้ปฏิบัติงานจาก AquaDAT ${r.aquadat ?? 0} · กลุ่ม 3 ${r.group3 ?? 0})${bad.length ? ` — ล้มเหลว: ${bad.join(', ')}` : ''}`);
       qc.invalidateQueries({ queryKey: ['whitelist'] });
     } catch (e) { setSyncMsg(`❌ ${e.message}`); }
     finally { setSyncing(false); }
@@ -609,8 +611,8 @@ function WhitelistTab() {
       <div className="bg-earth-DEFAULT rounded-xl p-5 shadow-sm border border-earth-border">
         <div className="flex items-center justify-between flex-wrap gap-3">
           <div>
-            <h2 className="font-semibold text-earth-ink">Sync จาก EHR (กลุ่ม 1 + 2)</h2>
-            <p className="text-xs text-earth-ink2 mt-0.5">ดึงรายชื่อพนักงานล่าสุดจาก ehr.mwa.co.th</p>
+            <h2 className="font-semibold text-earth-ink">Sync จาก EHR + AquaDAT (กลุ่ม 1 + 2 + 3)</h2>
+            <p className="text-xs text-earth-ink2 mt-0.5">พนักงานและผู้บริหาร (ผอ.กอง กผจ. / ผอ.ฝ่าย ฝผม.) จาก ehr.mwa.co.th · ผู้ปฏิบัติงาน (ลูกจ้าง) จาก AquaDAT</p>
           </div>
           <button onClick={handleSync} disabled={syncing || !canAction}
             className="px-4 py-2 bg-brand hover:bg-sky-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-medium rounded-lg">
@@ -672,6 +674,31 @@ function WhitelistTab() {
               </div>
             );
           })}
+
+          {/* ผู้ปฏิบัติงาน (ลูกจ้างจาก AquaDAT — ไม่มีผลัด) ต่อจากผลัด 4 */}
+          <div className="bg-earth-DEFAULT rounded-xl border border-earth-border shadow-sm overflow-hidden">
+            <div className="bg-teal-50 px-4 py-3 border-b border-teal-100">
+              <h3 className="font-semibold text-teal-900">ผู้ปฏิบัติงาน</h3>
+              <p className="text-xs text-teal-700 mt-0.5">ลูกจ้างจาก AquaDAT (ไม่มีข้อมูลผลัด) · {g2n.length} คน</p>
+            </div>
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="bg-earth-card text-xs text-earth-ink2">
+                  <th className="px-3 py-2 text-left">ชื่อ-สกุล</th>
+                  <th className="px-3 py-2 text-left">รหัสผู้ใช้งาน</th>
+                </tr>
+              </thead>
+              <tbody>
+                {g2n.map(e => (
+                  <tr key={e.id} className="border-b border-earth-border hover:bg-earth-DEFAULT">
+                    <td className="px-3 py-2 text-sm font-medium text-earth-ink">{e.name}</td>
+                    <td className="px-3 py-2 text-xs text-earth-ink2 font-mono">{e.user_code || '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {g2n.length === 0 && <p className="text-center py-3 text-earth-ink3 text-sm">ยังไม่มีรายชื่อ — กด Sync</p>}
+          </div>
         </div>
       </div>
 
@@ -1040,6 +1067,141 @@ function ReportSettingsTab() {
       >
         {saved ? '✓ บันทึกแล้ว' : saving ? 'กำลังบันทึก...' : 'บันทึก'}
       </button>
+
+      <MgmtUploadSettings />
+    </div>
+  );
+}
+
+// ── บัญชีเข้าระบบรายงานผู้บริหาร (172.16.198.150) — สำหรับปุ่ม "ส่งรายงาน" (admin เท่านั้น) ──
+function MgmtUploadSettings() {
+  const canAction = useContext(BypassCtx);
+  const { data, isLoading, isError, error } = useQuery({
+    queryKey: ['mgmt-upload-config'],
+    queryFn: () => get('/api/mgmt-upload/config'),
+    retry: false,
+  });
+  const [baseUrl, setBaseUrl] = useState('');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [enabled, setEnabled] = useState(false);
+  const [hasPw, setHasPw] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [msg, setMsg] = useState(null); // { ok, text }
+  const [confirmOpen, setConfirmOpen] = useState(false);
+
+  useEffect(() => {
+    if (!data) return;
+    setBaseUrl(data.base_url || '');
+    setUsername(data.username || '');
+    setEnabled(!!data.enabled);
+    setHasPw(!!data.has_password);
+    setPassword('');
+  }, [data]);
+
+  if (isError) {
+    return (
+      <div className="bg-earth-DEFAULT rounded-xl p-6 shadow-sm border border-earth-border">
+        <h2 className="font-semibold text-earth-ink">ส่งรายงานขึ้นระบบผู้บริหาร</h2>
+        <p className="text-xs text-earth-ink3 mt-1">
+          {error?.message === 'Unauthorized' ? 'ต้องเข้าสู่ระบบก่อน' : 'เฉพาะผู้ดูแลระบบ (admin) เท่านั้นที่ตั้งค่าบัญชีนี้ได้'}
+        </p>
+      </div>
+    );
+  }
+  if (isLoading) return null;
+
+  async function save() {
+    setConfirmOpen(false);
+    setSaving(true); setMsg(null);
+    try {
+      const d = await put('/api/mgmt-upload/config', { base_url: baseUrl, username, enabled, ...(password ? { password } : {}) });
+      setHasPw(!!d.has_password); setPassword('');
+      setSaved(true); setTimeout(() => setSaved(false), 2000);
+    } catch (e) { setMsg({ ok: false, text: 'บันทึกไม่สำเร็จ: ' + e.message }); }
+    finally { setSaving(false); }
+  }
+
+  async function test() {
+    setTesting(true); setMsg(null);
+    try {
+      // เทสด้วยค่าที่กรอกในฟอร์มขณะนี้ (ยังไม่บันทึกก็ได้) · รหัสว่าง = ใช้รหัสที่บันทึกไว้
+      await post('/api/mgmt-upload/check', { base_url: baseUrl, username, ...(password ? { password } : {}) });
+      setMsg({ ok: true, text: password ? 'ทดสอบรหัสที่กรอกสำเร็จ (ยังไม่ได้บันทึก)' : 'เข้าสู่ระบบสำเร็จ (ใช้รหัสที่บันทึกไว้)' });
+    } catch (e) { setMsg({ ok: false, text: 'ทดสอบไม่สำเร็จ: ' + e.message }); }
+    finally { setTesting(false); }
+  }
+
+  const inputCls = 'w-full border border-earth-border rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-brand disabled:opacity-40 disabled:cursor-not-allowed';
+
+  return (
+    <div className="bg-earth-DEFAULT rounded-xl p-6 shadow-sm border border-earth-border space-y-4">
+      <div>
+        <h2 className="font-semibold text-earth-ink">ส่งรายงานขึ้นระบบผู้บริหาร</h2>
+        <p className="text-xs text-earth-ink3 mt-0.5">บัญชีที่ใช้เข้า http://172.16.198.150/ สำหรับปุ่ม "ส่งรายงาน" ในหน้าบันทึกผล</p>
+      </div>
+      <div className="space-y-3">
+        <label className="block space-y-1">
+          <span className="text-sm text-earth-ink">URL ระบบปลายทาง</span>
+          <input className={inputCls} value={baseUrl} onChange={e => setBaseUrl(e.target.value)} disabled={!canAction} placeholder="http://172.16.198.150" />
+        </label>
+        <label className="block space-y-1">
+          <span className="text-sm text-earth-ink">Username</span>
+          <input className={inputCls} value={username} onChange={e => setUsername(e.target.value)} disabled={!canAction} autoComplete="off" />
+        </label>
+        <label className="block space-y-1">
+          <span className="text-sm text-earth-ink">รหัสผ่าน</span>
+          <input type="password" className={inputCls} value={password} onChange={e => setPassword(e.target.value)} disabled={!canAction}
+            autoComplete="new-password" placeholder={hasPw ? '•••••• (เว้นว่าง = ใช้รหัสเดิม)' : 'ยังไม่ได้ตั้งรหัสผ่าน'} />
+        </label>
+        <label className="flex items-center gap-2">
+          <input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} disabled={!canAction} />
+          <span className="text-sm text-earth-ink">เปิดใช้งานการส่งรายงาน</span>
+        </label>
+      </div>
+      {msg && <p className={`text-xs ${msg.ok ? 'text-green-700' : 'text-red-600'}`}>{msg.ok ? '✓ ' : '⚠️ '}{msg.text}</p>}
+      <div className="flex gap-2">
+        <button onClick={() => { setMsg(null); setConfirmOpen(true); }} disabled={saving || !canAction}
+          className="px-6 py-2 rounded-lg bg-brand text-white text-sm font-medium hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed">
+          {saved ? '✓ บันทึกแล้ว' : saving ? 'กำลังบันทึก...' : 'บันทึก'}
+        </button>
+        <button onClick={test} disabled={testing || !canAction}
+          className="px-4 py-2 rounded-lg border border-earth-border text-earth-ink2 text-sm font-medium hover:bg-earth disabled:opacity-40 disabled:cursor-not-allowed">
+          {testing ? 'กำลังทดสอบ...' : 'ทดสอบการเชื่อมต่อ'}
+        </button>
+      </div>
+
+      {confirmOpen && (
+        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4" onClick={() => setConfirmOpen(false)}>
+          <div className="bg-earth-card rounded-xl shadow-xl w-full max-w-md text-sm" onClick={e => e.stopPropagation()}>
+            <div className="px-4 py-3 border-b border-earth-border font-bold text-earth-ink text-base">ยืนยันบันทึกบัญชีส่งรายงาน</div>
+            <div className="px-4 py-3 space-y-3">
+              <p className="text-earth-ink2">จะตั้งบัญชีนี้เป็นค่าเริ่มต้นที่ระบบใช้ login เข้า <strong>{baseUrl || '—'}</strong> เวลากดปุ่ม "ส่งรายงาน"</p>
+              <div className="rounded-lg border border-earth-border overflow-hidden">
+                <table className="w-full">
+                  <tbody>
+                    {[['URL', baseUrl || '—'], ['Username', username || '—'],
+                      ['รหัสผ่าน', password ? 'เปลี่ยนเป็นรหัสใหม่' : (hasPw ? 'คงรหัสเดิม' : 'ยังไม่ได้ตั้ง')],
+                      ['สถานะ', enabled ? 'เปิดใช้งาน' : 'ปิดใช้งาน']].map(([k, v]) => (
+                      <tr key={k} className="border-b border-earth-border last:border-0">
+                        <td className="px-3 py-1.5 text-earth-ink3 w-28">{k}</td>
+                        <td className="px-3 py-1.5 font-semibold text-earth-ink">{v}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <p className="text-[11px] text-earth-ink3">แนะนำให้กด "ทดสอบการเชื่อมต่อ" ให้ผ่านก่อนบันทึก</p>
+            </div>
+            <div className="px-4 py-3 border-t border-earth-border flex justify-end gap-2">
+              <button onClick={() => setConfirmOpen(false)} className="px-3 py-1.5 rounded-lg border border-earth-border text-earth-ink2 hover:bg-earth">ยกเลิก</button>
+              <button onClick={save} disabled={saving} className="px-3 py-1.5 rounded-lg bg-brand text-white font-bold hover:opacity-90 disabled:opacity-40">{saving ? 'กำลังบันทึก...' : 'ยืนยันบันทึก'}</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -22,5 +22,16 @@
     "service_charge": 0
   },
   "rw_cost": 0,
-  "cwt_area_m2": 48000
+  "cwt_area_m2": 48000,
+  "kpi": {
+    "start_date": null,
+    "on_time_grace_min": 60,
+    "aquadat_unknown_after_h": 24,
+    "car_match_window_h": 48,
+    "chase_minutes_default": 10,
+    "labor_rate_thb_per_hour": null,
+    "recompute_days": 8,
+    "schedule_minutes": 60,
+    "targets": {}
+  }
 }

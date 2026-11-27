@@ -650,47 +650,38 @@ router.post('/record', async (req, res) => {
   for (const t of writeTargets(req)) rememberToken(t.token, t.api);   // ให้ queueWorker retry คิวของ OP ได้ (เหมือน /api/write/nodes)
 
   const stage = getStage();
+  if (!aqToken(req)) return res.status(401).json({ error: 'Not authenticated' });
 
-  if (stage === 2) {
-    return res.status(503).json({
-      error: 'ระบบกำลัง sync ข้อมูลกับ Aquadat กรุณารอสักครู่',
-      stage,
-    });
-  }
-
-  if (stage === 0) {
-    // AquaDAT 1 ออฟไลน์ → Uroboros (เหมือนเดิม) · AquaDAT 2 ที่ login อยู่ยังยิงตรงตาม cfg (ล้ม → ไม่เข้าคิว)
-    const [up, v2] = await Promise.all([
-      forwardToUroboros(records, station_id).then(result => ({ ok: true, result }), err => ({ ok: false, error: err.message })),
-      writeAll(req, records, { only: ['v2'] }),
-    ]);
-    queueFailed(v2, records);                                // v2 ล้ม → ไม่เข้าคิว (ทดสอบคู่ขนาน)
-    const systems = { ...v2.results };
-    if (!up.ok) console.error('[operator/record] forward to uroboros failed:', up.error);
-    if (!up.ok && !v2.any_ok) {
-      return res.status(502).json({ error: 'ไม่สามารถบันทึกข้อมูล offline ได้', detail: up.error, systems });
+  // AquaDAT 1 ยิงตรงได้เฉพาะ stage 1 + token จริง (ไม่ใช่ bypass). นอกนั้น — offline(0) / syncing(2) /
+  // bypass — บันทึกผ่าน Uroboros ซึ่งเป็นที่พักข้อมูล และ sync กลับเข้า AquaDAT 1 เองเมื่อ stage กลับมา
+  // (ไม่ hard-fail/503 ตอน ping เด้ง). AquaDAT 2 ที่ login อยู่ยิงตรงเสมอตาม cfg (ล้ม → ไม่เข้าคิว, ทดสอบคู่ขนาน)
+  const v1Direct = stage === 1 && writeTargets(req).some(t => t.api === 'v1');
+  if (v1Direct) {
+    try {
+      const out = await writeAll(req, records);
+      queueFailed(out, records);   // v1 ที่ล้มเข้าคิว (queueWorker retry ตอน stage 1) → ข้อมูลไม่หาย; v2 ที่ล้มไม่ส่งซ้ำ
+      return res.json({ ok: true, saved: records.length, station_id, stage, routed_to: 'aquadat', systems: out.results, warning: out.error });
+    } catch (err) {
+      console.error('[operator/record] aquadat write failed:', err.message);
+      return res.status(502).json({ error: err.message, stage });
     }
-    const warning = [!up.ok && `Uroboros (AquaDAT 1 offline): ${up.error}`, v2.error].filter(Boolean).join(' · ') || undefined;
-    return res.json({ ...(up.result || {}), ok: true, stage, routed_to: 'uroboros', systems, warning });
   }
 
-  // Stage 1: write to every logged-in AquaDAT (1 และ/หรือ 2); มีแต่ bypass → Uroboros เหมือนเดิม
-  try {
-    if (!aqToken(req)) return res.status(401).json({ error: 'Not authenticated' });
-
-    if (!writeTargets(req).length) {
-      const result = await forwardToUroboros(records, station_id);
-      return res.json({ ...result, stage, routed_to: 'uroboros' });
-    }
-
-    const out = await writeAll(req, records);
-    if (!out.any_ok) return res.status(502).json({ error: out.error, systems: out.results });
-    queueFailed(out, records);   // ส่งได้บางระบบ → v1 ที่ล้มเข้าคิว, v2 ที่ล้มไม่ส่งซ้ำ
-    return res.json({ ok: true, saved: records.length, station_id, stage, routed_to: 'aquadat', systems: out.results, warning: out.error });
-  } catch (err) {
-    console.error('[operator/record] aquadat write failed:', err.message);
-    return res.status(502).json({ error: err.message });
+  // Buffer path (AquaDAT 1): offline / syncing / bypass → Uroboros · AquaDAT 2 ยิงตรงพร้อมกัน
+  const [up, v2] = await Promise.all([
+    forwardToUroboros(records, station_id).then(
+      result => (result?.ok === false ? { ok: false, error: result?.error || 'บันทึกผ่าน Uroboros ไม่สำเร็จ' } : { ok: true, result }),
+      err => ({ ok: false, error: err.message })),
+    writeAll(req, records, { only: ['v2'] }),
+  ]);
+  queueFailed(v2, records);
+  const systems = { ...v2.results };
+  if (!up.ok) console.error('[operator/record] forward to uroboros failed:', up.error);
+  if (!up.ok && !v2.any_ok) {
+    return res.status(502).json({ error: 'ไม่สามารถบันทึกข้อมูลได้ (AquaDAT และ Uroboros ไม่ตอบสนอง)', detail: up.error, systems, stage });
   }
+  const warning = [!up.ok && `Uroboros (AquaDAT 1 ${stage === 1 ? 'bypass' : 'offline'}): ${up.error}`, v2.error].filter(Boolean).join(' · ') || undefined;
+  return res.json({ ...(up.result || {}), ok: true, saved: records.length, station_id, stage, routed_to: 'uroboros', systems, warning });
 });
 
 // GET /api/operator/aquadat-read?station=RWS1&trans_date=2026-07-11&dayshift_id=2

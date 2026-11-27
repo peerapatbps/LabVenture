@@ -426,6 +426,9 @@ async function main() {
     // 11. debug print ต้องไม่รั่วรหัสผ่าน / JWT เต็ม
     const leaked = [GOOD_PASS, V1_PASS, 'wrong', ...mock.tokens.keys(), ...mock.refresh.keys()].filter(s => log.includes(s));
     check('debug print ไม่รั่ว password/JWT/refreshToken', leaked.length === 0, leaked.length ? `leaked ${leaked.length}` : `${(log.match(/\[aq2\]/g) || []).length} บรรทัด [aq2]`);
+  } catch (e) {
+    console.log('\n──── server log tail (crash) ────\n' + log.slice(-3000));
+    throw e;
   } finally {
     if (HOLD) {
       const failedNow = results.filter(r => !r.ok).length;

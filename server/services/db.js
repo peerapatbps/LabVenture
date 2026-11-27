@@ -125,9 +125,23 @@ function initDb() {
     correction_deadline: 'TEXT',
     prevention_deadline: 'TEXT',
     followup2_deadline: 'TEXT',
+    // ค่าที่พบหลายบรรทัด: JSON [{value, direction:'above'|'below', threshold, unit}]
+    // (แถวแรกยัง mirror ลง recorded_value/threshold_* เดิม เพื่อ Event Class / Chem Lab / รายงานเก่า)
+    findings: 'TEXT',
+    // ผู้รับปัจจุบันเมื่อมีการส่งต่อ (status 15). NULL = ผู้รับตามข้อ 1.3 (receiver_name) ยังถือใบอยู่
+    assignee_name: 'TEXT',
+    assignee_dept: 'TEXT',
   };
   for (const [col, def] of Object.entries(newCarCols)) {
     if (!carCols.includes(col)) db.run(`ALTER TABLE car_log ADD COLUMN ${col} ${def}`);
+  }
+  // เลิกใช้สถานะ 45 "นำเข้าที่ประชุม" (ช่วงสั้น ๆ 17 พ.ย. 2569) → 50 + ป้าย s4_to_meeting
+  for (const r of db.all('SELECT id, form_data FROM car_log WHERE status_code = 45')) {
+    let fd = {};
+    try { fd = JSON.parse(r.form_data || '{}'); } catch { /* keep {} */ }
+    fd.s4_to_meeting = true;
+    db.run("UPDATE car_log SET status_code = 50, current_step = 'validated', form_data = ? WHERE id = ?", [JSON.stringify(fd), r.id]);
+    console.log(`[DB] car_log #${r.id}: status 45 → 50 (ประเด็นเข้าที่ประชุม)`);
   }
   // Migrate existing records to status_code
   db.run(`UPDATE car_log SET status_code = CASE current_step
@@ -196,6 +210,10 @@ function initDb() {
   if (!wlCols.includes('position_label')) {
     db.run('ALTER TABLE car_whitelist ADD COLUMN position_label TEXT');
   }
+  // Migration: รหัสผู้ใช้งาน AquaDAT (user_name) ของผู้ปฏิบัติงานที่ sync จาก AquaDAT
+  if (!wlCols.includes('user_code')) {
+    db.run('ALTER TABLE car_whitelist ADD COLUMN user_code TEXT');
+  }
 
   // Migration: add chemical_type + stage columns to chem_history
   const chemCols = db.all('PRAGMA table_info(chem_history)').map(c => c.name);
@@ -230,6 +248,16 @@ function initDb() {
       UNIQUE(trans_dtm, shift_range)
     )
   `);
+  // Migration (กรณีที่ 4): source = 'login' (ชื่อจากการ login จริง) | 'bypass' (เลือกจาก dropdown ตอนออฟไลน์)
+  // login มาก่อนเสมอ — แถว bypass ถูกทับได้ แต่แถว login ไม่ถูกทับด้วย bypass
+  const srCols = db.all('PRAGMA table_info(slot_recorders)').map(c => c.name);
+  if (!srCols.includes('source')) {
+    db.run('ALTER TABLE slot_recorders ADD COLUMN source TEXT');
+    db.run(`UPDATE slot_recorders SET source = CASE
+              WHEN recorder_name LIKE '%(Offline)' OR recorder_name LIKE '%(Dev)' OR recorder_name LIKE 'Dev [%' THEN 'bypass'
+              ELSE 'login' END
+            WHERE source IS NULL`);
+  }
 
   // AquaDAT write failure queue — insert on fail, update status in-place, never delete
   db.run(`
@@ -643,6 +671,9 @@ function initDb() {
       at          TEXT
     )
   `);
+
+  // KPI / Outcome (CAR Lean proposal): event log + fact + metric tables — docs/kpi_decision_log.md
+  require('./kpi/schema').initKpiSchema(db);
 
   db.run('CREATE TABLE IF NOT EXISTS db_meta (key TEXT PRIMARY KEY, value TEXT)');
   const tables = listTables(db);

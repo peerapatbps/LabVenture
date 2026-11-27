@@ -28,3 +28,6 @@ LabVenture.exe
 # DB backups (contain plant data) / python cache
 *.db.bak-*
 __pycache__/
+
+# มี credential ของระบบรายงานผู้บริหาร (172.16.198.150) — แก้ผ่านหน้า Config, ไม่ commit
+server/config/mgmt_upload.json

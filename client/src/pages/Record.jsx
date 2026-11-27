@@ -6,7 +6,8 @@ import { get, post } from '../api.js';
 import { isSuperadmin, canOpenPage } from '../config/pageAccess.js';
 import { initRefDate, setRefDate, confirmNonToday } from '../utils/refDate.js';
 import DateSyncBar from '../components/DateSyncBar.jsx';
-import ExportBar, { DosingSyncButton } from '../components/PrintReport.jsx';
+import ReloginModal from '../components/ReloginModal.jsx';
+import ExportBar, { DosingSyncButton, SendToMgmtButton } from '../components/PrintReport.jsx';
 
 const SLOTS_2H = ['01:00','03:00','05:00','07:00','09:00','11:00','13:00','15:00','17:00','19:00','21:00','23:00'];
 const SLOTS_4H = new Set(['01:00','05:00','09:00','13:00','17:00','21:00']);
@@ -366,7 +367,7 @@ export default function Record() {
   const [syncing, setSyncing] = useState(false);
   const [syncMsg, setSyncMsg] = useState(null);
   const qc = useQueryClient();
-  const [stage, setStage] = useState(1);
+  const [stage, setStage] = useState(null); // null = ยังไม่รู้ (รอ /stage ครั้งแรก) — อย่า assume ว่าออนไลน์
   const autoSwitchFiredRef = useRef(false);
   // true เมื่อ user เลือกหลักเวลาเอง (หรือมาจาก ?slot=) → หยุด auto-follow นาฬิกา
   // reset เองเมื่อ F5 หรือออกไปหน้าอื่นแล้วกลับมา (component remount)
@@ -615,6 +616,54 @@ export default function Record() {
       .catch(() => { autoSwitchFiredRef.current = false; });
   }, [stage, me?.bypass, me?.role, qc]); // eslint-disable-line
 
+  // ── กรณีที่ 4: ผู้บันทึกรายผลัด ──
+  // ออฟไลน์ (bypass) → ต้องเลือกชื่อจาก whitelist กลุ่ม 1 ก่อนบันทึก
+  // ออนไลน์ (login จริง) → dropdown ล็อกเป็นชื่อผู้ login (server ให้ชื่อ login มาก่อนชื่อที่เลือกในผลัดเดียวกัน)
+  const isBypass = !!me?.bypass;
+  const { data: recorderList = [] } = useQuery({
+    queryKey: ['write-recorders'],
+    queryFn: () => get('/api/write/recorders'),
+    enabled: isBypass,
+  });
+  const [recorderPick, setRecorderPick] = useState(() => {
+    try { return sessionStorage.getItem('record.recorderPick') || ''; } catch { return ''; }
+  });
+  function pickRecorder(name) {
+    setRecorderPick(name);
+    try { sessionStorage.setItem('record.recorderPick', name); } catch {}
+  }
+  // ออฟไลน์รอบถัดไปหลังเคย login จริง → เลือกชื่อคนที่ login ไว้ให้ก่อน (เปลี่ยนได้) — ทำครั้งเดียวต่อช่วงออฟไลน์
+  // gcTime 0 + รอ isFetching จบ: กันอ่านผลเก่าที่ cache ไว้จากช่วงออฟไลน์ก่อน (ตอนนั้นยังไม่มีคน login) แล้วตัดสินผิด
+  const { data: savedLogin, isFetching: savedFetching } = useQuery({
+    queryKey: ['auth-saved', isBypass],
+    queryFn: () => get('/api/auth/saved'),
+    enabled: isBypass,
+    gcTime: 0,
+  });
+  const preselectDoneRef = useRef(false);
+  useEffect(() => {
+    if (!isBypass) { preselectDoneRef.current = false; return; }
+    if (preselectDoneRef.current || !savedLogin || savedFetching || recorderList.length === 0) return;
+    preselectDoneRef.current = true;
+    const name = savedLogin.available ? savedLogin.name : null;
+    if (!recorderPick && name && recorderList.some(p => p.name === name)) pickRecorder(name);
+  }, [isBypass, savedLogin, savedFetching, recorderList]); // eslint-disable-line
+
+  // ชื่อที่เลือกไว้ต้องยังอยู่ใน whitelist (กันค่าค้างจาก session ก่อน)
+  const pickValid = recorderList.some(p => p.name === recorderPick);
+  const recorderName = isBypass ? (pickValid ? recorderPick : '') : (me?.name ?? '');
+  const needRecorder = isBypass && !recorderName;
+
+  // ระบบกลับมา stage 1 ระหว่างใช้ bypass → บังคับ login ใหม่ด้วย popup กลางจอ (ชื่อผู้ login จะแทน dropdown)
+  // ไม่เปลี่ยนหน้า → ค่าที่กรอกค้างไว้ไม่หาย; ถ้าระบบกลับไปออฟไลน์ระหว่างนั้น popup หายเอง
+  const needRelogin = stage === 1 && !!bypassRole;
+  function handleRelogin() {
+    try { sessionStorage.removeItem('record.recorderPick'); } catch {}
+    setRecorderPick('');
+    qc.invalidateQueries({ queryKey: ['me'] });
+    qc.invalidateQueries({ queryKey: ['auth-saved'] });
+  }
+
   const mutation = useMutation({
     mutationFn: async (keysToSubmit) => {
       const records = keysToSubmit.map(k => ({
@@ -623,7 +672,7 @@ export default function Record() {
         trans_time: selectedSlot,
         trans_value: String(values[k]),
       }));
-      return post('/api/write/nodes', { records, plant_id: nodesConfig.plant_id, recorder_name: me?.name ?? null });
+      return post('/api/write/nodes', { records, plant_id: nodesConfig.plant_id, recorder_name: recorderName || null });
     },
     onSuccess: (data) => {
       const oor = allParamKeys.filter(k => isOutOfRange(k, values[k]));
@@ -640,7 +689,7 @@ export default function Record() {
   });
 
   function handleSubmit() {
-    if (!canRecord) return;
+    if (!canRecord || needRecorder) return;
     if (!confirmNonToday(selectedDate)) return;
     setSubmitted(false);
     setCarPrompts([]);
@@ -673,7 +722,7 @@ export default function Record() {
   }
 
   function handleConfirm() {
-    if (!canRecord) { setConfirmDialog(d => ({ ...d, open: false })); return; }
+    if (!canRecord || needRecorder) { setConfirmDialog(d => ({ ...d, open: false })); return; }
     setConfirmDialog(d => ({ ...d, open: false }));
     mutation.mutate(confirmDialog.keysToSubmit);
   }
@@ -690,6 +739,7 @@ export default function Record() {
 
   return (
     <div className="w-full space-y-4">
+      {needRelogin && <ReloginModal offlineRecorder={recorderName || null} onSuccess={handleRelogin} />}
       {/* Retroactive confirm modal */}
       {excelFail && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 px-4">
@@ -765,7 +815,7 @@ export default function Record() {
               </button>
               <button
                 onClick={handleConfirm}
-                disabled={!canRecord}
+                disabled={!canRecord || needRecorder}
                 className="flex-1 px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-40 disabled:cursor-not-allowed text-white text-sm font-semibold transition-colors"
               >
                 ยืนยันบันทึก {confirmDialog.keysToSubmit.length} ค่า
@@ -796,17 +846,37 @@ export default function Record() {
 
       {/* Time slot selector */}
       <div className="bg-earth-DEFAULT rounded-xl p-4 shadow-sm border border-earth-border space-y-2">
-        <div className="flex items-center justify-between">
-          <p className="text-xs text-earth-ink3">เลือกรอบเวลา</p>
-          <div className="flex items-center gap-2">
-            <span className={`flex items-center gap-1 text-xs font-medium ${
-              stage === 0 ? 'text-red-500' : stage === 2 ? 'text-amber-500' : 'text-emerald-600'
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs text-earth-ink3 whitespace-nowrap">เลือกรอบเวลา</p>
+          <div className="flex flex-wrap items-center justify-end gap-2 min-w-0">
+            <span className={`flex items-center gap-1 text-xs font-medium whitespace-nowrap ${
+              stage == null ? 'text-earth-ink3' : stage === 0 ? 'text-red-500' : stage === 2 ? 'text-amber-500' : 'text-emerald-600'
             }`}>
               <span className={`inline-block w-2 h-2 rounded-full ${
-                stage === 0 ? 'bg-red-500' : stage === 2 ? 'bg-amber-400' : 'bg-emerald-500'
+                stage == null ? 'bg-gray-300' : stage === 0 ? 'bg-red-500' : stage === 2 ? 'bg-amber-400' : 'bg-emerald-500'
               }`} />
-              {stage === 0 ? 'ออฟไลน์' : stage === 2 ? 'ซิงค์' : (existingValues?.source === 'aquadat2' ? 'AquaDAT 2' : 'AquaDAT 1')}
+              {stage == null ? '…' : stage === 0 ? 'ออฟไลน์' : stage === 2 ? 'ซิงค์' : (existingValues?.source === 'aquadat2' ? 'AquaDAT 2' : 'AquaDAT 1')}
             </span>
+            {/* กรณีที่ 4: ผู้บันทึก — ออฟไลน์เลือกจาก whitelist กลุ่ม 1 / ออนไลน์ล็อกเป็นชื่อผู้ login */}
+            {isBypass ? (
+              <select
+                id="recorder-pick"
+                aria-label="ผู้บันทึก"
+                value={pickValid ? recorderPick : ''}
+                onChange={e => pickRecorder(e.target.value)}
+                className={`max-w-[220px] border rounded-lg px-2 py-1 text-xs text-earth-ink focus:outline-none focus:ring-2 focus:ring-brand ${needRecorder ? 'border-red-400 bg-red-50' : 'border-earth-border bg-earth-DEFAULT'}`}
+              >
+                <option value="">— เลือกผู้บันทึก —</option>
+                {recorderList.map(p => (
+                  <option key={p.name} value={p.name}>{p.name}{p.position_label ? ` · ${p.position_label}` : ''}</option>
+                ))}
+              </select>
+            ) : recorderName ? (
+              <select id="recorder-pick" aria-label="ผู้บันทึก" value={recorderName} disabled
+                className="max-w-[220px] border border-earth-border rounded-lg px-2 py-1 text-xs bg-earth-DEFAULT text-earth-ink2 cursor-not-allowed">
+                <option value={recorderName}>{recorderName}</option>
+              </select>
+            ) : null}
             {(queueCount > 0 || excelQueueCount > 0) && (
               <button
                 onClick={() => retryMutation.mutate()}
@@ -881,6 +951,7 @@ export default function Record() {
           })()}
           <DosingSyncButton key={'dose' + selectedDate} date={selectedDate} className="ml-auto" />
           <ExportBar key={selectedDate} date={selectedDate} weekly={selectedSlot === WEEKLY_SLOT} />
+          <SendToMgmtButton key={'send' + selectedDate} date={selectedDate} weekly={selectedSlot === WEEKLY_SLOT} />
         </div>
         {scenario && (
           <p className="text-xs text-blue-600">เกณฑ์: <strong>{scenario.name}</strong>{scenario.epidemic && ' + โหมดโรคระบาด'}{scenario.rev > 1 && ` (rev ${scenario.rev})`}</p>
@@ -991,10 +1062,18 @@ export default function Record() {
             );
           })}
 
+          {needRecorder && (
+            <p className="text-xs text-red-600 text-center">
+              {recorderList.length === 0
+                ? 'ไม่มีรายชื่อใน Whitelist CAR กลุ่ม 1 — เพิ่มได้ที่หน้า Config › Whitelist'
+                : 'โหมดออฟไลน์: เลือกผู้บันทึกที่หัว “เลือกรอบเวลา” ก่อนจึงจะบันทึกได้'}
+            </p>
+          )}
+
           <button
             onClick={handleSubmit}
-            disabled={mutation.isPending || !canSubmit || !canRecord}
-            title={!canRecord ? 'ปิดการบันทึกเมื่ออยู่ใน Bypass Mode' : undefined}
+            disabled={mutation.isPending || !canSubmit || !canRecord || needRecorder}
+            title={!canRecord ? 'ปิดการบันทึกเมื่ออยู่ใน Bypass Mode' : needRecorder ? 'เลือกผู้บันทึกก่อน' : undefined}
             className="w-full bg-brand hover:bg-sky-700 disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold py-4 rounded-xl touch-target transition-colors text-base"
           >
             {mutation.isPending ? 'กำลังบันทึก...' : `บันทึก ${allParamKeys.length} ค่า — รอบ ${selectedSlot}`}

@@ -7,6 +7,7 @@ const fs = require('fs');
 const path = require('path');
 const JSZip = require('jszip');
 const { fiscalYearBE } = require('./carCreate');
+const { getFindings, formatFinding } = require('./carFindings');
 
 const TEMPLATE_DIR = path.join(__dirname, '..', 'templates');
 const CAR_FORM = 'F-MS-QSHE-สบค-08 Rev02.xlsx';
@@ -145,10 +146,9 @@ const idx = (v, list) => { const i = list.indexOf(v); return i < 0 ? null : i; }
 function findingText(car) {
   // ≥/≤ have no glyph in the form's Thai fonts (Excel falls back to an oversized one)
   let t = String(car.parameter_name || '').replace(/\s*≥\s*/g, ' ไม่ต่ำกว่า ').replace(/\s*≤\s*/g, ' ไม่เกิน ');
-  if (car.recorded_value != null) {
-    const dir = car.threshold_direction === 'below' ? 'ไม่ต่ำกว่า' : 'ไม่เกิน';
-    t += ` — ค่าที่พบ ${car.recorded_value}${car.threshold_value != null ? ` (เกณฑ์ ${dir} ${car.threshold_value})` : ''}`;
-  }
+  const findings = getFindings(car);
+  if (findings.length === 1) t += ` — ค่าที่พบ ${formatFinding(findings[0], 'thai')}`;
+  else if (findings.length > 1) t += ` — ค่าที่พบ ${findings.map((f, i) => `${i + 1}) ${formatFinding(f, 'thai')}`).join(' ; ')}`;
   return t;
 }
 
@@ -201,20 +201,25 @@ async function buildCarForm(car) {
   if (fd.s4_check1_by) s.dots('B31', [fd.s4_check1_by, fd.s4_check1_by_pos]);
 
   // ส่วนที่ 4
-  const kinds = [fd.s2_correction ? 0 : null, fd.s2_prevention ? 1 : null];
+  // ☑ การแก้ไข / ☑ ป้องกัน ตามที่เลือกในแต่ละครั้ง (CAR เก่าที่ไม่มีการเลือก → ตามแผนที่มีในส่วนที่ 2)
+  const legacyKinds = [fd.s2_correction ? 0 : null, fd.s2_prevention ? 1 : null];
+  const kindsOf = items => (Array.isArray(items)
+    ? [items.includes('correction') ? 0 : null, items.includes('prevention') ? 1 : null]
+    : legacyKinds);
   const result = r => (r === 'pass' ? 0 : r === 'fail' ? 1 : null);
   if (fd.s4_check1_result) {
-    s.tick('C33', kinds);
+    s.tick('C33', kindsOf(fd.s4_check1_items));
     s.tick('I33', [result(fd.s4_check1_result)]);
     spread(fd.s4_check1_notes, 75, 2).forEach((l, i) => s.text(`B${35 + i}`, l));
     s.gaps('B37', [fd.s4_check1_by, fd.s4_check1_by_pos, ...dmy(fd.s4_check1_date)]);
   }
-  if (fd.s4_check1_result === 'fail') {
-    s.append('H35', fd.s4_check2_deadline && longDate(fd.s4_check2_deadline));
+  // กำหนดติดตามครั้งที่ 2: ไม่ผ่าน หรือผ่านบางส่วน (เช่น แก้ไขผ่าน รอตรวจป้องกัน)
+  if (fd.s4_check1_result && fd.s4_check2_deadline) {
+    s.append('H35', longDate(fd.s4_check2_deadline));
     s.append('H36', fd.s4_check2_owner);
   }
   if (fd.s4_check2_result) {
-    s.tick('C38', kinds);
+    s.tick('C38', kindsOf(fd.s4_check2_items));
     s.tick('I38', [result(fd.s4_check2_result)]);
     spread(fd.s4_check2_notes, 105, 2).forEach((l, i) => s.text(`B${40 + i}`, l));
     s.gaps('B42', [fd.s4_check2_by, fd.s4_check2_by_pos, ...dmy(fd.s4_check2_date)]);

@@ -397,6 +397,10 @@ function ingestRows(date, columns, rows, table = 'node_records') {
       inserted++;
     }
   }
+  // KPI: ค่าที่ sync มาจาก AquaDAT → ป้ายแหล่งที่มา (ไม่ใช่การบันทึกผ่าน LabVenture ณ เวลานี้)
+  const kpiEvents = require('../services/kpi/events');
+  kpiEvents.stampRecordLog(recordedAt, { source: 'aquadat_sync' });
+  kpiEvents.markSyncedFirstSeen(recordedAt);
 
   persist();
   return { inserted, skipped };
