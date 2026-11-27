@@ -67,7 +67,8 @@
     "daily": "I9"
   },
   "RW.TSS": {
-    "05:00": "M21"
+    "05:00": "M21",
+    "daily": "M21"
   },
   "Incoming.Thamuang.turb": {
     "daily": "L6"

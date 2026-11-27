@@ -161,14 +161,14 @@ async function main() {
     const noCell = Object.entries(uiSlotOf).filter(([k, s]) => s && cellMap[k] && !cellMap[k][s]).map(([k, s]) => `${k}@${s}`);
     check('1e param รายวันทุกตัวมีเซลล์ Excel ตรงกับ slot ที่หน้าเว็บบันทึก', noCell.length === 0, noCell.slice(0, 6).join(', '));
 
-    // 1d: progress นับ OC ของ CW/FW เป็นรอบ 09:00 รอบเดียว (ไม่มี 21:00 / ไม่อยู่แท็บรายวัน)
+    // 1d: progress นับ OC (RW/CW/FW) เป็นรอบ 09:00 รอบเดียว — OC วัดวันละครั้งที่ 09:00 เท่านั้น
     const prog = await api('GET', `/api/progress/nodes-today?date=${TEST_DATE}`);
     const pOf = k => prog.data.nodes.flatMap(nd => nd.params).find(x => x.param_key === k);
     const cw = pOf('CW1.OC'), fw = pOf('FW4.OC'), rw = pOf('RW.OC');
-    check('1d progress: CW/FW OC = รอบ 09:00 อย่างเดียว (บันทึกแล้ว), RW OC = 09:00 + 21:00',
+    check('1d progress: OC ของ RW/CW/FW = รอบ 09:00 อย่างเดียว (CW1 บันทึกแล้ว)',
       JSON.stringify(cw?.slots.map(s => [s.slot, s.done])) === '[["09:00",true]]'
         && JSON.stringify(fw?.slots.map(s => s.slot)) === '["09:00"]'
-        && JSON.stringify(rw?.slots.map(s => s.slot)) === '["09:00","21:00"]',
+        && JSON.stringify(rw?.slots.map(s => s.slot)) === '["09:00"]',
       `CW1=${JSON.stringify(cw?.slots.map(s => [s.slot, s.done]))} FW4=${JSON.stringify(fw?.slots.map(s => s.slot))} RW=${JSON.stringify(rw?.slots.map(s => s.slot))}`);
 
     // ── 2. ไม่สำเร็จ: ไฟล์ถูกเปิดค้าง (จำลองเครื่องอื่นถือไฟล์) ──
